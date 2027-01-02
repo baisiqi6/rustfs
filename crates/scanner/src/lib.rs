@@ -23,7 +23,7 @@
 
 use bytes::Bytes;
 use http::HeaderMap;
-use rustfs_config::server_config::{Config as ServerConfig, get_global_server_config as config_get_global_server_config};
+pub(crate) use rustfs_config::server_config::get_global_server_config as resolve_scanner_server_config;
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,12 +40,9 @@ use storage_api::owner::{
     EcstoreReplicationConfigurationExt, EcstoreReplicationScannerBridge, EcstoreResultType, EcstoreScanGuard, EcstoreSetDisks,
     EcstoreStorageError, EcstoreStore, EcstoreVersioningApi, HTTPPreconditions, HTTPRangeSpec, ObjectIO, ObjectOperations,
     ObjectToDelete, ScannerPublicationCommitScope, ScannerReplicationHealObject, ScannerReplicationHealResult,
-    ScannerReplicationQueueAdmission, ecstore_apply_expiry_rule, ecstore_apply_transition_rule_with_incarnation,
-    ecstore_expiry_state_handle, ecstore_get_global_tier_config_mgr, ecstore_get_lifecycle_config,
-    ecstore_get_object_lock_config, ecstore_get_replication_config, ecstore_invalidate_admin_data_usage_snapshot_cache,
-    ecstore_invalidate_data_usage_snapshot_cache, ecstore_is_erasure, ecstore_is_reserved_or_invalid_bucket,
-    ecstore_lifecycle_version_delete_target, ecstore_list_path_raw, ecstore_object_opts_from_object_info,
-    ecstore_path2_bucket_object, ecstore_path2_bucket_object_with_base_path, ecstore_read_config,
+    ScannerReplicationQueueAdmission, ecstore_expiry_state_handle, ecstore_get_global_tier_config_mgr,
+    ecstore_invalidate_admin_data_usage_snapshot_cache, ecstore_invalidate_data_usage_snapshot_cache,
+    ecstore_lifecycle_version_delete_target, ecstore_object_opts_from_object_info, ecstore_read_config,
     ecstore_replace_bucket_usage_memory_from_info, ecstore_resolve_object_store_handle, ecstore_save_config,
     scanner_replication_config_for_lifecycle_eval,
 };
@@ -54,6 +51,15 @@ use storage_api::owner::{
     EcstoreDiskOption, EcstoreDiskStore, EcstoreEndpoint, EcstoreEndpointServerPools, EcstoreEndpoints, EcstoreExpiryState,
     EcstoreInstanceContext, EcstorePoolEndpoints, ecstore_config_init, ecstore_init_bucket_metadata_sys,
     ecstore_init_local_disks_with_instance_ctx, ecstore_new_disk,
+};
+pub(crate) use storage_api::owner::{
+    ecstore_apply_expiry_rule as apply_expiry_rule, ecstore_apply_transition_rule_with_incarnation as apply_transition_rule,
+    ecstore_get_lifecycle_config as get_lifecycle_config, ecstore_get_object_lock_config as get_object_lock_config,
+    ecstore_get_replication_config as get_replication_config, ecstore_is_erasure as scanner_is_erasure,
+    ecstore_is_reserved_or_invalid_bucket as is_reserved_or_invalid_bucket, ecstore_list_path_raw as list_path_raw,
+    ecstore_path2_bucket_object as path2_bucket_object,
+    ecstore_path2_bucket_object_with_base_path as path2_bucket_object_with_base_path,
+    ecstore_resolve_object_store_handle as resolve_scanner_object_store_handle,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -411,24 +417,6 @@ pub(crate) async fn new_disk(ep: &Endpoint, opt: &DiskOption) -> DiskResult<Disk
     ecstore_new_disk(ep, opt).await
 }
 
-pub(crate) async fn get_lifecycle_config(
-    bucket: &str,
-) -> EcstoreResult<(rustfs_gateway_types::persistence::PersistedLifecycleConfiguration, time::OffsetDateTime)> {
-    ecstore_get_lifecycle_config(bucket).await
-}
-
-pub(crate) async fn get_object_lock_config(
-    bucket: &str,
-) -> EcstoreResult<(rustfs_gateway_types::persistence::PersistedObjectLockConfiguration, time::OffsetDateTime)> {
-    ecstore_get_object_lock_config(bucket).await
-}
-
-pub(crate) async fn get_replication_config(
-    bucket: &str,
-) -> EcstoreResult<(rustfs_gateway_types::persistence::PersistedReplicationConfiguration, time::OffsetDateTime)> {
-    ecstore_get_replication_config(bucket).await
-}
-
 pub(crate) trait ScannerLifecycleConfigExt {
     fn has_active_rules(&self, prefix: &str) -> bool;
 }
@@ -527,23 +515,6 @@ where
 #[inline(always)]
 pub(crate) fn is_virtual_or_non_local_disk(disk: &Disk) -> bool {
     !matches!(disk, Disk::Local(_))
-}
-
-pub(crate) async fn apply_transition_rule(
-    event: &Event,
-    src: &LcEventSrc,
-    oi: &ScannerObjectInfo,
-    notification_bucket_incarnation: Option<uuid::Uuid>,
-) -> bool {
-    ecstore_apply_transition_rule_with_incarnation(event, src, oi, notification_bucket_incarnation).await
-}
-
-pub(crate) async fn apply_expiry_rule(event: &Event, src: &LcEventSrc, oi: &ScannerObjectInfo) -> bool {
-    ecstore_apply_expiry_rule(event, src, oi).await
-}
-
-pub(crate) fn resolve_scanner_server_config() -> Option<ServerConfig> {
-    config_get_global_server_config()
 }
 
 /// How long the scanner caches the runtime tier-name list before re-reading
@@ -848,26 +819,6 @@ pub(crate) async fn queue_replication_heal(
         .into()
 }
 
-pub(crate) fn resolve_scanner_object_store_handle() -> Option<Arc<ECStore>> {
-    ecstore_resolve_object_store_handle()
-}
-
-pub(crate) fn is_reserved_or_invalid_bucket(bucket: &str, strict: bool) -> bool {
-    ecstore_is_reserved_or_invalid_bucket(bucket, strict)
-}
-
-pub(crate) fn path2_bucket_object(name: &str) -> (String, String) {
-    ecstore_path2_bucket_object(name)
-}
-
-pub(crate) fn path2_bucket_object_with_base_path(base_path: &str, path: &str) -> (String, String) {
-    ecstore_path2_bucket_object_with_base_path(base_path, path)
-}
-
-pub(crate) async fn scanner_is_erasure() -> bool {
-    ecstore_is_erasure().await
-}
-
 pub(crate) async fn scanner_disk_is_online(disk: &Disk) -> bool {
     EcstoreDiskAPI::is_online(disk).await
 }
@@ -1084,10 +1035,6 @@ where
         },
     );
     write.await
-}
-
-pub(crate) async fn list_path_raw(rx: CancellationToken, opts: ListPathRawOptions) -> std::result::Result<(), DiskError> {
-    ecstore_list_path_raw(rx, opts).await
 }
 
 pub(crate) async fn replace_bucket_usage_memory_from_info(data_usage_info: &rustfs_data_usage::DataUsageInfo) {
