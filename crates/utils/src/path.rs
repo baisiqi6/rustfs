@@ -397,13 +397,7 @@ pub fn path_to_bucket_object_with_base_path(base_path: &str, path: &str) -> (Str
     }
 
     // 2. Trim leading separators
-    while let Some(c) = p.chars().next() {
-        if is_separator(c as u8) {
-            p = &p[c.len_utf8()..];
-        } else {
-            break;
-        }
-    }
+    p = p.trim_start_matches(|c| c == '/' || (cfg!(target_os = "windows") && c == '\\'));
 
     // 3. Find split point
     let idx = if cfg!(target_os = "windows") {
@@ -1556,6 +1550,33 @@ mod tests {
 
         assert_eq!(bucket, "s3-test-bucket");
         assert_eq!(object, "中文/日本語/한글-9cd5599a-f8eb-4e24-9df7-32ecd8d8ad1f");
+    }
+
+    #[test]
+    fn test_path_to_bucket_object_preserves_unicode_bucket_prefix() {
+        let cases = [
+            ("/Ｏmybucket/secret.txt", "Ｏmybucket", "secret.txt"),
+            ("Ｏmybucket/secret.txt", "Ｏmybucket", "secret.txt"),
+            ("/įbucket/key", "įbucket", "key"),
+            ("/丯bucket/key", "丯bucket", "key"),
+            ("///Ｏmybucket/secret.txt", "Ｏmybucket", "secret.txt"),
+            ("/Ｏ", "Ｏ", ""),
+            ("/｜mybucket/key", "｜mybucket", "key"),
+            ("///mybucket/key", "mybucket", "key"),
+        ];
+
+        for (path, expected_bucket, expected_object) in cases {
+            let (bucket, object) = path_to_bucket_object(path);
+            assert_eq!(bucket, expected_bucket, "path: {path:?}");
+            assert_eq!(object, expected_object, "path: {path:?}");
+        }
+    }
+
+    #[test]
+    fn test_path_to_bucket_object_with_base_path_preserves_unicode_bucket_prefix() {
+        let (bucket, object) = path_to_bucket_object_with_base_path("/base", "/base/Ｏmybucket/key");
+        assert_eq!(bucket, "Ｏmybucket");
+        assert_eq!(object, "key");
     }
 
     proptest! {
