@@ -140,7 +140,7 @@ pub(crate) type TierConfigUpdateError = crate::storage::storage_api::TierConfigU
 
 pub(crate) fn acquire_or_probe_cross_pool_fence_fleet_proof()
 -> BoxFuture<'static, Option<ecstore_notification::CrossPoolFenceFleetProofToken>> {
-    Box::pin(async move { ecstore_notification::acquire_or_probe_cross_pool_fence_fleet_proof().await })
+    ecstore_notification::acquire_or_probe_cross_pool_fence_fleet_proof()
 }
 
 pub(crate) mod runtime_sources {
@@ -297,12 +297,11 @@ pub(crate) mod lifecycle {
         bucket: &'a str,
         options: ManualTransitionRunOptions,
     ) -> super::BoxFuture<'a, super::Result<ManualTransitionRunReport>> {
-        Box::pin(async move {
+        Box::pin(
             super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::enqueue_transition_for_existing_objects_scoped(
                 api, bucket, options,
-            )
-            .await
-        })
+            ),
+        )
     }
 
     pub(crate) use super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::manual_transition_queue_snapshot;
@@ -443,7 +442,7 @@ pub(crate) mod replication {
     pub(crate) type MrfOpKind = super::ecstore_bucket::replication::MrfOpKind;
 
     pub(crate) fn read_durable_mrf_backlog(api: std::sync::Arc<super::ECStore>) -> super::BoxFuture<'static, DurableMrfBacklog> {
-        Box::pin(async move { super::ecstore_bucket::replication::read_durable_mrf_backlog(api).await })
+        super::ecstore_bucket::replication::read_durable_mrf_backlog(api)
     }
 
     pub(crate) fn resync_opts(
@@ -680,26 +679,10 @@ pub(crate) type DailyAllTierStats = ecstore_bucket::lifecycle::tier_last_day_sta
 
 pub(crate) use ecstore_capacity::is_reserved_or_invalid_bucket;
 
-pub(crate) fn read_admin_config<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
-    Box::pin(async move { ecstore_config::com::read_config(api, file).await })
-}
-
 pub(crate) fn read_admin_config_without_migrate(
     api: Arc<ECStore>,
 ) -> BoxFuture<'static, Result<rustfs_config::server_config::Config>> {
-    Box::pin(async move { ecstore_config::com::read_config_without_migrate(api).await })
-}
-
-pub(crate) fn read_admin_server_config_with_generation(
-    api: Arc<ECStore>,
-) -> BoxFuture<'static, Result<(rustfs_config::server_config::Config, Option<uuid::Uuid>)>> {
-    Box::pin(async move { crate::storage::storage_api::read_server_config_with_generation(api).await })
-}
-
-pub(crate) fn read_existing_admin_server_config_no_lock(
-    api: Arc<ECStore>,
-) -> BoxFuture<'static, Result<rustfs_config::server_config::Config>> {
-    Box::pin(async move { ecstore_config::com::read_existing_server_config_no_lock(api).await })
+    Box::pin(ecstore_config::com::read_config_without_migrate(api))
 }
 
 #[cfg(test)]
@@ -749,13 +732,13 @@ where
 }
 
 pub(crate) fn read_admin_server_config_snapshot(api: Arc<ECStore>) -> BoxFuture<'static, Result<AdminServerConfigSnapshot>> {
-    Box::pin(async move { ecstore_config::com::read_server_config_snapshot(api).await })
+    Box::pin(ecstore_config::com::read_server_config_snapshot(api))
 }
 
 pub(crate) fn read_optional_admin_server_config(
     api: Arc<ECStore>,
 ) -> BoxFuture<'static, Result<Option<ecstore_config::com::PersistedServerConfig>>> {
-    Box::pin(async move { ecstore_config::com::read_optional_server_config_with_generation(api).await })
+    Box::pin(ecstore_config::com::read_optional_server_config_with_generation(api))
 }
 
 pub(crate) fn save_admin_server_config_snapshot<'a>(
@@ -763,7 +746,7 @@ pub(crate) fn save_admin_server_config_snapshot<'a>(
     cfg: &'a rustfs_config::server_config::Config,
     snapshot: &'a AdminServerConfigSnapshot,
 ) -> BoxFuture<'a, Result<AdminServerConfigSaveResult>> {
-    Box::pin(async move { ecstore_config::com::save_server_config_snapshot_with_generation(api, cfg, snapshot).await })
+    Box::pin(ecstore_config::com::save_server_config_snapshot_with_generation(api, cfg, snapshot))
 }
 
 pub(crate) fn with_admin_server_config_read_lock<F, Fut, T>(api: Arc<ECStore>, operation: F) -> BoxFuture<'static, Result<T>>
@@ -772,7 +755,7 @@ where
     Fut: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    Box::pin(async move { ecstore_config::com::with_server_config_read_lock(api, operation).await })
+    Box::pin(ecstore_config::com::with_server_config_read_lock(api, operation))
 }
 
 pub(crate) fn init_admin_config_defaults() {
@@ -783,7 +766,7 @@ pub(crate) fn collect_local_metrics<'a>(
     types: MetricType,
     opts: &'a CollectMetricsOpts,
 ) -> BoxFuture<'a, rustfs_madmin::metrics::RealtimeMetrics> {
-    Box::pin(async move { ecstore_metrics::collect_local_metrics(types, opts).await })
+    Box::pin(ecstore_metrics::collect_local_metrics(types, opts))
 }
 
 pub(crate) struct AdminErrorRef(fn() -> &'static AdminError);
@@ -812,6 +795,7 @@ pub(crate) static ERR_TIER_NOT_FOUND: AdminErrorRef = AdminErrorRef(|| &ecstore_
 pub(crate) static ERR_TIER_RESERVED_NAME: AdminErrorRef = AdminErrorRef(|| &ecstore_tier::tier_handlers::ERR_TIER_RESERVED_NAME);
 
 pub(crate) mod data_usage {
+    use crate::storage::storage_api::ecstore_data_usage;
     pub(crate) use crate::storage::storage_api::ecstore_data_usage::{
         AdminUsageSnapshot, ObservedBucketUsage, load_admin_data_usage_from_backend_cached,
         load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, verified_account_bucket_usage,
@@ -823,9 +807,7 @@ pub(crate) mod data_usage {
         buckets: &'a [String],
         baseline: &'a rustfs_data_usage::DataUsageInfo,
     ) -> super::BoxFuture<'a, std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin(store, buckets, baseline).await
-        })
+        Box::pin(ecstore_data_usage::load_bucket_scan_progress_for_admin(store, buckets, baseline))
     }
 
     pub(crate) fn load_bucket_scan_progress_for_admin_checked<'a>(
@@ -834,12 +816,9 @@ pub(crate) mod data_usage {
         baseline: &'a rustfs_data_usage::DataUsageInfo,
         window: Option<rustfs_data_usage::BucketScanWindow>,
     ) -> super::BoxFuture<'a, Option<std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress>>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin_checked(
-                store, buckets, baseline, window,
-            )
-            .await
-        })
+        Box::pin(ecstore_data_usage::load_bucket_scan_progress_for_admin_checked(
+            store, buckets, baseline, window,
+        ))
     }
 
     pub(crate) fn load_data_usage_from_backend(
@@ -904,14 +883,18 @@ pub(crate) mod config {
     pub(crate) use super::storageclass;
     pub(crate) use super::{
         AdminServerConfigSaveResult, AdminServerConfigSnapshot, RUSTFS_META_BUCKET, STORAGE_CLASS_SUB_SYS, delete_admin_config,
-        init_admin_config_defaults, read_admin_config, read_admin_config_without_migrate, read_admin_server_config_snapshot,
-        read_admin_server_config_with_generation, read_existing_admin_server_config_no_lock, read_optional_admin_server_config,
-        save_admin_config, save_admin_server_config_snapshot, with_admin_server_config_read_lock,
+        init_admin_config_defaults, read_admin_config_without_migrate, read_admin_server_config_snapshot,
+        read_optional_admin_server_config, save_admin_config, save_admin_server_config_snapshot,
+        with_admin_server_config_read_lock,
     };
     #[cfg(test)]
     pub(crate) use super::{
         read_admin_config_without_migrate_no_lock, save_admin_server_config, save_admin_server_config_no_lock,
         with_admin_server_config_write_lock,
+    };
+    pub(crate) use crate::storage::storage_api::{
+        read_config as read_admin_config, read_existing_server_config_no_lock as read_existing_admin_server_config_no_lock,
+        read_server_config_with_generation as read_admin_server_config_with_generation,
     };
 }
 

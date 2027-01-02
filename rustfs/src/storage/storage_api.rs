@@ -1609,7 +1609,7 @@ pub(crate) fn reconcile_bucket_resync_target_intents<'a>(
 }
 
 pub(crate) fn all_local_disk() -> BoxFuture<'static, Vec<DiskStore>> {
-    Box::pin(async move { ecstore_storage::all_local_disk().await })
+    Box::pin(ecstore_storage::all_local_disk())
 }
 
 pub(crate) fn bucket_metadata_runtime_initialized() -> bool {
@@ -1687,7 +1687,7 @@ pub(crate) fn init_ecstore_config() {
 }
 
 pub(crate) fn init_global_config_sys(store: Arc<ECStore>) -> BoxFuture<'static, Result<()>> {
-    Box::pin(async move { ecstore_config::init_global_config_sys(store).await })
+    Box::pin(ecstore_config::init_global_config_sys(store))
 }
 
 /// Returns true when an `init_global_config_sys` failure is deterministic
@@ -1702,7 +1702,7 @@ pub(crate) fn init_local_disks_with_instance_ctx<'a>(
     instance_ctx: &'a Arc<InstanceContext>,
     endpoint_pools: EndpointServerPools,
 ) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async move { ecstore_storage::init_local_disks_with_instance_ctx(instance_ctx, endpoint_pools).await })
+    ecstore_storage::init_local_disks_with_instance_ctx(instance_ctx, endpoint_pools)
 }
 
 /// Test-only legacy entry: registers disks into the ambient (process-default)
@@ -1748,7 +1748,7 @@ pub(crate) async fn stage_prefix_local_disks_preserving_rpc_map(
 }
 
 pub(crate) fn new_global_notification_sys(endpoint_pools: EndpointServerPools) -> BoxFuture<'static, Result<()>> {
-    Box::pin(async move { ecstore_notification::new_global_notification_sys(endpoint_pools).await })
+    ecstore_notification::new_global_notification_sys(endpoint_pools)
 }
 
 pub(crate) fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
@@ -1760,19 +1760,19 @@ pub(crate) fn read_config<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a,
 }
 
 pub(crate) fn read_config_no_lock<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
-    Box::pin(async move { ecstore_config::com::read_config_no_lock(api, file).await })
+    Box::pin(ecstore_config::com::read_config_no_lock(api, file))
 }
 
 pub(crate) fn read_server_config_with_generation(
     api: Arc<ECStore>,
 ) -> BoxFuture<'static, Result<(rustfs_config::server_config::Config, Option<uuid::Uuid>)>> {
-    Box::pin(async move { ecstore_config::com::read_server_config_with_generation(api).await })
+    Box::pin(ecstore_config::com::read_server_config_with_generation(api))
 }
 
 pub(crate) fn read_existing_server_config_no_lock(
     api: Arc<ECStore>,
 ) -> BoxFuture<'static, Result<rustfs_config::server_config::Config>> {
-    Box::pin(async move { ecstore_config::com::read_existing_server_config_no_lock(api).await })
+    Box::pin(ecstore_config::com::read_existing_server_config_no_lock(api))
 }
 
 pub(crate) fn prewarm_local_disk_id_map_with_instance_ctx<'a>(instance_ctx: &'a Arc<InstanceContext>) -> BoxFuture<'a, ()> {
@@ -1791,11 +1791,11 @@ pub(crate) fn save_config_no_lock<'a>(
     data: Vec<u8>,
     guard: &'a ecstore_object::WriteCommitGuard,
 ) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async move { ecstore_config::com::save_config_no_lock(api, file, data, guard).await })
+    Box::pin(ecstore_config::com::save_config_no_lock(api, file, data, guard))
 }
 
 pub(crate) fn delete_config_no_lock<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async move { ecstore_config::com::delete_config_no_lock(api, file).await })
+    Box::pin(ecstore_config::com::delete_config_no_lock(api, file))
 }
 
 /// A no-op namespace lock cannot serialize read-modify-write operations.
@@ -2051,15 +2051,15 @@ pub(crate) fn persist_force_delete_intent(
     api: Arc<ECStore>,
     entry: ecstore_bucket::replication::MrfReplicateEntry,
 ) -> BoxFuture<'static, Result<()>> {
-    Box::pin(async move { ecstore_bucket::replication::persist_force_delete_intent(api, entry).await })
+    ecstore_bucket::replication::persist_force_delete_intent(api, entry)
 }
 
 pub(crate) fn commit_force_delete_intent(api: Arc<ECStore>, operation_id: uuid::Uuid) -> BoxFuture<'static, Result<()>> {
-    Box::pin(async move { ecstore_bucket::replication::commit_force_delete_intent(api, operation_id).await })
+    ecstore_bucket::replication::commit_force_delete_intent(api, operation_id)
 }
 
 pub(crate) fn complete_force_delete_intent(api: Arc<ECStore>, operation_id: uuid::Uuid) -> BoxFuture<'static, Result<()>> {
-    Box::pin(async move { ecstore_bucket::replication::complete_force_delete_intent(api, operation_id).await })
+    ecstore_bucket::replication::complete_force_delete_intent(api, operation_id)
 }
 
 pub(crate) fn get_bucket_website_config_for_store<'a>(

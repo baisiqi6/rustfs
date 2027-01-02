@@ -47,9 +47,10 @@ pub(crate) mod admin {
         get_pools: bool,
         include_inventory: bool,
     ) -> super::BoxFuture<'static, (rustfs_madmin::InfoMessage, Option<rustfs_madmin::ClusterInventory>)> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_admin::get_server_info_with_inventory(get_pools, include_inventory).await
-        })
+        Box::pin(crate::storage::storage_api::ecstore_admin::get_server_info_with_inventory(
+            get_pools,
+            include_inventory,
+        ))
     }
 }
 
@@ -225,9 +226,7 @@ pub(crate) mod bucket {
         lifecycle: &'a rustfs_gateway_types::persistence::PersistedLifecycleConfiguration,
         obj: &'a lifecycle::lifecycle::ObjectOpts,
     ) -> super::BoxFuture<'a, lifecycle::lifecycle::Event> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::Lifecycle::predict_expiration(lifecycle, obj).await
-        })
+        crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::Lifecycle::predict_expiration(lifecycle, obj)
     }
 
     pub(crate) fn validate_restore_request(
@@ -587,6 +586,7 @@ pub(crate) mod bucket {
             use std::sync::Arc;
 
             use super::bucket_lifecycle_audit::LcEventSrc;
+            use crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops as operations;
 
             #[cfg(test)]
             pub(crate) fn init_background_expiry(
@@ -602,35 +602,20 @@ pub(crate) mod bucket {
                 api: Arc<crate::storage::storage_api::ECStore>,
                 bucket: &'a str,
             ) -> super::super::super::BoxFuture<'a, Result<(), crate::storage::storage_api::StorageError>> {
-                Box::pin(async move {
-                    crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::enqueue_expiry_for_existing_objects(
-                        api, bucket,
-                    )
-                    .await
-                })
+                Box::pin(operations::enqueue_expiry_for_existing_objects(api, bucket))
             }
 
             pub(crate) fn enqueue_transition_for_existing_objects<'a>(
                 api: Arc<crate::storage::storage_api::ECStore>,
                 bucket: &'a str,
             ) -> super::super::super::BoxFuture<'a, Result<(), crate::storage::storage_api::StorageError>> {
-                Box::pin(async move {
-                    crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::enqueue_transition_for_existing_objects(
-                        api, bucket,
-                    )
-                    .await
-                })
+                Box::pin(operations::enqueue_transition_for_existing_objects(api, bucket))
             }
 
             pub(crate) fn run_stale_multipart_upload_cleanup_once(
                 api: Arc<crate::storage::storage_api::ECStore>,
             ) -> super::super::super::BoxFuture<'static, usize> {
-                Box::pin(async move {
-                    crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::run_stale_multipart_upload_cleanup_once(
-                        api,
-                    )
-                    .await
-                })
+                Box::pin(operations::run_stale_multipart_upload_cleanup_once(api))
             }
 
             pub(crate) fn enqueue_transition_immediate<'a>(
@@ -638,14 +623,7 @@ pub(crate) mod bucket {
                 src: LcEventSrc,
                 incarnation: Option<uuid::Uuid>,
             ) -> super::super::super::BoxFuture<'a, ()> {
-                Box::pin(async move {
-                    crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::enqueue_transition_immediate(
-                        oi,
-                        src,
-                        incarnation,
-                    )
-                    .await;
-                })
+                Box::pin(operations::enqueue_transition_immediate(oi, src, incarnation))
             }
 
             pub(crate) fn post_restore_opts<'a>(
@@ -656,32 +634,21 @@ pub(crate) mod bucket {
                 'a,
                 Result<crate::storage::storage_api::StorageObjectOptions, crate::storage::storage_api::StorageError>,
             > {
-                Box::pin(async move {
-                    crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::post_restore_opts(
-                        version_id, bucket, object,
-                    )
-                    .await
-                })
+                Box::pin(operations::post_restore_opts(version_id, bucket, object))
             }
 
             pub(crate) fn validate_transition_tier<'a>(
                 lc: &'a rustfs_gateway_types::persistence::PersistedLifecycleConfiguration,
             ) -> super::super::super::BoxFuture<'a, Result<(), std::io::Error>> {
-                Box::pin(async move {
-                    crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::validate_transition_tier(lc)
-                        .await
-                })
+                Box::pin(operations::validate_transition_tier(lc))
             }
 
             pub(crate) fn validate_lifecycle_config<'a>(
                 lc: &'a rustfs_gateway_types::persistence::PersistedLifecycleConfiguration,
                 lock_config: &'a rustfs_gateway_types::persistence::PersistedObjectLockConfiguration,
             ) -> super::super::super::BoxFuture<'a, Result<(), std::io::Error>> {
-                Box::pin(async move {
-                    use crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::Lifecycle as _;
-
-                    lc.validate(lock_config).await
-                })
+                use crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::Lifecycle as _;
+                lc.validate(lock_config)
             }
 
             /// The `std::io::ErrorKind` [`validate_lifecycle_config`] uses for a
@@ -812,14 +779,13 @@ pub(crate) mod bucket {
                 obj_info: &'a crate::storage::storage_api::ObjectInfo,
                 bypass_governance: bool,
             ) -> super::super::super::BoxFuture<'a, Option<crate::storage::storage_api::ObjectLockBlockReason>> {
-                Box::pin(async move {
+                Box::pin(
                     crate::storage::storage_api::ecstore_bucket::object_lock::objectlock_sys::check_object_lock_for_deletion(
                         bucket,
                         obj_info,
                         bypass_governance,
-                    )
-                    .await
-                })
+                    ),
+                )
             }
 
             pub(crate) use crate::storage::storage_api::ecstore_bucket::object_lock::objectlock_sys::{
@@ -933,12 +899,7 @@ pub(crate) mod bucket {
             })
         }
 
-        pub(crate) fn commit_force_delete_intent(
-            store: Arc<crate::storage::storage_api::ECStore>,
-            operation_id: Uuid,
-        ) -> super::super::BoxFuture<'static, crate::storage::storage_api::Result<()>> {
-            Box::pin(async move { crate::storage::storage_api::commit_force_delete_intent(store, operation_id).await })
-        }
+        pub(crate) use crate::storage::storage_api::commit_force_delete_intent;
 
         /// Test-only counter of `must_replicate_object` invocations.
         ///
