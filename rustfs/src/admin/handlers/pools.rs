@@ -214,8 +214,36 @@ macro_rules! log_pool_response_emitted {
     };
 }
 
-fn endpoints_from_context() -> Option<crate::admin::storage_api::runtime::EndpointServerPools> {
-    current_endpoints_handle()
+fn decommission_endpoints(operation: &str, audit: PoolAuditContext<'_>) -> S3Result<EndpointServerPools> {
+    let PoolAuditContext {
+        request_id,
+        actor,
+        remote_addr,
+    } = audit;
+    let event = operation_to_event(operation);
+    let Some(endpoints) = current_endpoints_handle() else {
+        log_pool_request_rejected_with_context(event, "not_implemented", request_id, actor, remote_addr);
+        return Err(s3_error!(NotImplemented));
+    };
+    if endpoints.legacy() {
+        log_pool_request_rejected_with_context(event, "legacy_endpoints_not_supported", request_id, actor, remote_addr);
+        return Err(s3_error!(NotImplemented));
+    }
+    Ok(endpoints)
+}
+
+fn decommission_pool_index(
+    query: &StatusPoolQuery,
+    endpoints: &EndpointServerPools,
+    operation: &str,
+    audit: PoolAuditContext<'_>,
+) -> S3Result<usize> {
+    let idx = if query.by_id.as_str() == "true" {
+        parse_pool_idx_by_id(&query.pool, endpoints.as_ref().len())
+    } else {
+        endpoints.get_pool_idx(&query.pool)
+    };
+    idx.ok_or_else(|| pool_admin_pool_not_found_error_with_audit(operation, &query.pool, audit))
 }
 
 fn validate_start_decommission_guards(decommission_running: bool, rebalance_running: bool) -> rustfs_s3_types::S3Result<()> {
@@ -734,21 +762,7 @@ impl Operation for StartDecommission {
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
         let audit = PoolAuditContext::new(&request_id, &actor, &remote_addr);
 
-        let Some(endpoints) = endpoints_from_context() else {
-            log_pool_request_rejected_with_context("start_decommission", "not_implemented", &request_id, &actor, &remote_addr);
-            return Err(s3_error!(NotImplemented));
-        };
-
-        if endpoints.legacy() {
-            log_pool_request_rejected_with_context(
-                "start_decommission",
-                "legacy_endpoints_not_supported",
-                &request_id,
-                &actor,
-                &remote_addr,
-            );
-            return Err(s3_error!(NotImplemented));
-        }
+        let endpoints = decommission_endpoints("start decommission", audit)?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(decommission_admin_not_initialized_error_with_audit("start decommission", audit));
@@ -921,38 +935,12 @@ impl Operation for CancelDecommission {
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
         let audit = PoolAuditContext::new(&request_id, &actor, &remote_addr);
 
-        let Some(endpoints) = endpoints_from_context() else {
-            log_pool_request_rejected_with_context("cancel_decommission", "not_implemented", &request_id, &actor, &remote_addr);
-            return Err(s3_error!(NotImplemented));
-        };
-
-        if endpoints.legacy() {
-            log_pool_request_rejected_with_context(
-                "cancel_decommission",
-                "legacy_endpoints_not_supported",
-                &request_id,
-                &actor,
-                &remote_addr,
-            );
-            return Err(s3_error!(NotImplemented));
-        }
+        let endpoints = decommission_endpoints("cancel decommission", audit)?;
 
         let query = parse_mutation_pool_query(req.uri())
             .map_err(|_| pool_admin_query_parse_error_with_audit("cancel decommission", audit))?;
 
-        let is_byid = query.by_id.as_str() == "true";
-
-        let has_idx = {
-            if is_byid {
-                parse_pool_idx_by_id(&query.pool, endpoints.as_ref().len())
-            } else {
-                endpoints.get_pool_idx(&query.pool)
-            }
-        };
-
-        let Some(idx) = has_idx else {
-            return Err(pool_admin_pool_not_found_error_with_audit("cancel decommission", &query.pool, audit));
-        };
+        let idx = decommission_pool_index(&query, &endpoints, "cancel decommission", audit)?;
 
         if let Some(client) = decommission_peer_target(&endpoints, idx, "cancel decommission", audit)? {
             client
@@ -1023,38 +1011,12 @@ impl Operation for ClearDecommission {
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
         let audit = PoolAuditContext::new(&request_id, &actor, &remote_addr);
 
-        let Some(endpoints) = endpoints_from_context() else {
-            log_pool_request_rejected_with_context("clear_decommission", "not_implemented", &request_id, &actor, &remote_addr);
-            return Err(s3_error!(NotImplemented));
-        };
-
-        if endpoints.legacy() {
-            log_pool_request_rejected_with_context(
-                "clear_decommission",
-                "legacy_endpoints_not_supported",
-                &request_id,
-                &actor,
-                &remote_addr,
-            );
-            return Err(s3_error!(NotImplemented));
-        }
+        let endpoints = decommission_endpoints("clear decommission", audit)?;
 
         let query = parse_mutation_pool_query(req.uri())
             .map_err(|_| pool_admin_query_parse_error_with_audit("clear decommission", audit))?;
 
-        let is_byid = query.by_id.as_str() == "true";
-
-        let has_idx = {
-            if is_byid {
-                parse_pool_idx_by_id(&query.pool, endpoints.as_ref().len())
-            } else {
-                endpoints.get_pool_idx(&query.pool)
-            }
-        };
-
-        let Some(idx) = has_idx else {
-            return Err(pool_admin_pool_not_found_error_with_audit("clear decommission", &query.pool, audit));
-        };
+        let idx = decommission_pool_index(&query, &endpoints, "clear decommission", audit)?;
 
         if let Some(client) = decommission_peer_target(&endpoints, idx, "clear decommission", audit)? {
             client
