@@ -331,10 +331,12 @@ fn test_stream_io_roundtrip() -> Result<(), crate::Error> {
 #[test]
 fn test_stream_io_large_data_roundtrip() -> Result<(), crate::Error> {
     let password = b"access:secret";
-    let data = vec![0xAB; 32 * 1024]; // > SIO_BUF_SIZE to test fragmentation
-    let encrypted = encrypt_stream_io(password, &data)?;
-    let decrypted = decrypt_stream_io(password, &encrypted)?;
-    assert_eq!(data, decrypted);
+    for len in [16384, 16385, 32 * 1024] {
+        let data = vec![0xAB; len];
+        let encrypted = encrypt_stream_io(password, &data)?;
+        let decrypted = decrypt_stream_io(password, &encrypted)?;
+        assert_eq!(data, decrypted, "roundtrip failed for length {len}");
+    }
     Ok(())
 }
 
@@ -350,11 +352,29 @@ fn test_stream_io_wrong_password_fails() {
 #[test]
 fn test_stream_io_empty_data() -> Result<(), crate::Error> {
     let password = b"access:secret";
-    let data: &[u8] = &[];
-    let encrypted = encrypt_stream_io(password, data)?;
+    let encrypted = encrypt_stream_io(password, b"")?;
+    assert_eq!(encrypted.len(), 57);
     let decrypted = decrypt_stream_io(password, &encrypted)?;
     assert!(decrypted.is_empty());
+    assert!(decrypt_stream_io(b"wrong:password", &encrypted).is_err());
+
+    for index in [0, encrypted.len() / 2, encrypted.len() - 1] {
+        let mut corrupted = encrypted.clone();
+        corrupted[index] ^= 0xFF;
+        assert!(decrypt_stream_io(password, &corrupted).is_err(), "corrupted byte {index}");
+    }
     Ok(())
+}
+
+#[test]
+fn test_stream_io_header_without_body_fails() {
+    let mut header = [0u8; 41];
+    for id in [0x00, 0x01, 0x02] {
+        header[32] = id;
+        for password in [PASSWORD, EMPTY_PASSWORD] {
+            assert!(matches!(decrypt_stream_io(password, &header), Err(crate::Error::ErrDecryptFailed(_))));
+        }
+    }
 }
 
 #[test]
@@ -377,7 +397,14 @@ fn test_stream_io_truncated_data_fails() {
     let password = b"access:secret";
     let data = b"test";
     let encrypted = encrypt_stream_io(password, data).expect("encrypt should succeed");
-    let truncated = &encrypted[..40]; // less than 41-byte header
-    let result = decrypt_stream_io(password, truncated);
-    assert!(result.is_err(), "truncated data should fail decrypt");
+    assert!(matches!(
+        decrypt_stream_io(password, &encrypted[..40]),
+        Err(crate::Error::ErrUnexpectedHeader)
+    ));
+    for len in [41, 42, 56] {
+        assert!(matches!(
+            decrypt_stream_io(password, &encrypted[..len]),
+            Err(crate::Error::ErrDecryptFailed(_))
+        ));
+    }
 }

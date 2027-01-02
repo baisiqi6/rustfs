@@ -64,6 +64,10 @@ fn decrypt_stream<A>(aead: A, nonce_prefix: &[u8], body: &[u8], overhead: usize)
 where
     A: AeadInPlace,
 {
+    if body.len() < overhead {
+        return Err(Error::ErrDecryptFailed(aes_gcm::aead::Error));
+    }
+
     let ciphertext_len = SIO_BUF_SIZE + overhead;
     let mut ad = build_associated_data(&aead, nonce_prefix)?;
     let mut plain = Vec::with_capacity(body.len());
@@ -193,7 +197,7 @@ where
     let mut seq_num: u32 = 1;
     let mut pos = 0;
 
-    while pos < data.len() {
+    loop {
         let remaining = data.len() - pos;
         let is_last = remaining <= SIO_BUF_SIZE;
 
@@ -217,7 +221,51 @@ where
 
         pos += chunk_len;
         seq_num += 1;
+
+        if is_last {
+            break;
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aes_gcm_empty_stream() -> Result<(), Error> {
+        // sio-go reference vector from crates/sse/src/kms/minio.rs.
+        let key: [u8; 32] = std::array::from_fn(|index| 0x10 + u8::try_from(index).expect("index is below 32"));
+        let nonce_prefix = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7];
+        let expected = b"\x90\x8c\x14\xd9\xc3\x8a\x43\xd4\xa7\x45\xd3\xca\xcb\x41\xec\x24";
+        let aead = Aes256Gcm::new_from_slice(&key).expect("valid AES-256-GCM key");
+
+        let mut encrypted = Vec::new();
+        encrypt_stream(aead.clone(), &nonce_prefix, b"", &mut encrypted, AES_GCM_OVERHEAD)?;
+        assert_eq!(encrypted.as_slice(), expected);
+        assert!(decrypt_stream(aead.clone(), &nonce_prefix, expected, AES_GCM_OVERHEAD)?.is_empty());
+        assert!(matches!(
+            decrypt_stream(aead, &nonce_prefix, &[], AES_GCM_OVERHEAD),
+            Err(Error::ErrDecryptFailed(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_chacha20poly1305_empty_stream() -> Result<(), Error> {
+        let aead = ChaCha20Poly1305::new_from_slice(&[0x10; 32]).expect("valid ChaCha20Poly1305 key");
+        let nonce_prefix = [0xa0; SIO_NONCE_PREFIX_LEN];
+
+        let mut encrypted = Vec::new();
+        encrypt_stream(aead.clone(), &nonce_prefix, b"", &mut encrypted, CHACHA_OVERHEAD)?;
+        assert_eq!(encrypted.len(), CHACHA_OVERHEAD);
+        assert!(decrypt_stream(aead.clone(), &nonce_prefix, &encrypted, CHACHA_OVERHEAD)?.is_empty());
+        assert!(matches!(
+            decrypt_stream(aead, &nonce_prefix, &[], CHACHA_OVERHEAD),
+            Err(Error::ErrDecryptFailed(_))
+        ));
+        Ok(())
+    }
 }
