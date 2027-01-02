@@ -193,64 +193,22 @@ async fn submit_at(request: &SubmitRequest<'_>, path: &'static str) -> S3Result<
     let mut url = configured_url()?;
     url.set_path(path);
     let client = configured_client().await?;
-    let response = client
-        .post(url)
-        .json(request)
-        .send()
-        .await
-        .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"))?;
-
-    match response.status() {
-        StatusCode::OK => {
-            let body = bounded_body(response, MAX_RECEIPT_BYTES).await?;
-            let receipt: Receipt = serde_json::from_slice(&body)
-                .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner receipt invalid"))?;
-            if receipt.version != 1 || receipt.run_id.is_nil() || !literal(&receipt.pool) || receipt.deadline_unix_micros <= 0 {
-                return Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner receipt invalid"));
-            }
-            Ok(receipt)
-        }
-        StatusCode::CONFLICT => Err(s3::error(S3ErrorCode::InvalidRequest, "idempotency key conflicts with existing job")),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            Err(s3::error(S3ErrorCode::AccessDenied, "plugin runner rejected request"))
-        }
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            Err(s3::error(S3ErrorCode::InvalidRequest, "plugin runner rejected request"))
-        }
-        _ => Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable")),
-    }
+    let response = client.post(url).json(request).send().await;
+    let body = bounded_body(check_response(response, submit_status_error)?, MAX_RECEIPT_BYTES).await?;
+    decode_response(&body, "plugin runner receipt invalid", |receipt: &Receipt| {
+        receipt.version == 1 && !receipt.run_id.is_nil() && literal(&receipt.pool) && receipt.deadline_unix_micros > 0
+    })
 }
 
 pub(crate) async fn query(request: &QueryRequest<'_>) -> S3Result<QueryResponse> {
     let mut url = configured_url()?;
     url.set_path(QUERY_ENDPOINT_PATH);
     let client = configured_client().await?;
-    let response = client
-        .post(url)
-        .json(request)
-        .send()
-        .await
-        .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"))?;
-
-    match response.status() {
-        StatusCode::OK => {
-            let body = bounded_body(response, MAX_QUERY_RESPONSE_BYTES).await?;
-            let result: QueryResponse = serde_json::from_slice(&body)
-                .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner query response invalid"))?;
-            if !valid_query_response(&result, request.run_id) {
-                return Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner query response invalid"));
-            }
-            Ok(result)
-        }
-        StatusCode::NOT_FOUND => Err(s3::error(S3ErrorCode::NoSuchKey, "plugin run not found")),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            Err(s3::error(S3ErrorCode::AccessDenied, "plugin runner rejected request"))
-        }
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            Err(s3::error(S3ErrorCode::InvalidRequest, "plugin runner rejected request"))
-        }
-        _ => Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable")),
-    }
+    let response = client.post(url).json(request).send().await;
+    let body = bounded_body(check_response(response, lookup_status_error)?, MAX_QUERY_RESPONSE_BYTES).await?;
+    decode_response(&body, "plugin runner query response invalid", |result| {
+        valid_query_response(result, request.run_id)
+    })
 }
 
 pub(crate) async fn history(request: &HistoryRequest<'_>) -> S3Result<HistoryResponse> {
@@ -270,53 +228,22 @@ pub(crate) async fn history(request: &HistoryRequest<'_>) -> S3Result<HistoryRes
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()
-        .await
-        .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"))?;
-
-    match response.status() {
-        StatusCode::OK => {
-            let body = bounded_body(response, MAX_HISTORY_RESPONSE_BYTES).await?;
-            let result: HistoryResponse = serde_json::from_slice(&body)
-                .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner history response invalid"))?;
-            if !valid_history_response(&result, request.run_id) {
-                return Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner history response invalid"));
-            }
-            Ok(result)
-        }
-        StatusCode::NOT_FOUND => Err(s3::error(S3ErrorCode::NoSuchKey, "plugin run not found")),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            Err(s3::error(S3ErrorCode::AccessDenied, "plugin runner rejected request"))
-        }
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            Err(s3::error(S3ErrorCode::InvalidRequest, "plugin runner rejected request"))
-        }
-        _ => Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable")),
-    }
+        .await;
+    let body = bounded_body(check_response(response, lookup_status_error)?, MAX_HISTORY_RESPONSE_BYTES).await?;
+    decode_response(&body, "plugin runner history response invalid", |result| {
+        valid_history_response(result, request.run_id)
+    })
 }
 
 pub(crate) async fn cancel(request: &CancelRequest<'_>) -> S3Result<CancelResponse> {
     let mut url = configured_url()?;
     url.set_path(CANCEL_ENDPOINT_PATH);
     let client = configured_client().await?;
-    let response = client
-        .post(url)
-        .json(request)
-        .send()
-        .await
-        .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"))?;
-
-    match response.status() {
-        StatusCode::OK => {
-            let body = bounded_body(response, MAX_RECEIPT_BYTES).await?;
-            let result: CancelResponse = serde_json::from_slice(&body)
-                .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner cancel response invalid"))?;
-            if !valid_cancel_response(&result, request.run_id) {
-                return Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner cancel response invalid"));
-            }
-            Ok(result)
-        }
-        status => Err(cancel_status_error(status)),
-    }
+    let response = client.post(url).json(request).send().await;
+    let body = bounded_body(check_response(response, cancel_status_error)?, MAX_RECEIPT_BYTES).await?;
+    decode_response(&body, "plugin runner cancel response invalid", |result| {
+        valid_cancel_response(result, request.run_id)
+    })
 }
 
 pub(crate) async fn page(request: &PageRequest<'_>) -> S3Result<PageResponse> {
@@ -336,27 +263,11 @@ pub(crate) async fn page(request: &PageRequest<'_>) -> S3Result<PageResponse> {
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()
-        .await
-        .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"))?;
-
-    match response.status() {
-        StatusCode::OK => {
-            let body = bounded_body(response, MAX_PAGE_RESPONSE_BYTES).await?;
-            let result: PageResponse = serde_json::from_slice(&body)
-                .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner page response invalid"))?;
-            if !valid_page_response(&result, request.limit) {
-                return Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner page response invalid"));
-            }
-            Ok(result)
-        }
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            Err(s3::error(S3ErrorCode::AccessDenied, "plugin runner rejected request"))
-        }
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            Err(s3::error(S3ErrorCode::InvalidRequest, "plugin runner rejected request"))
-        }
-        _ => Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable")),
-    }
+        .await;
+    let body = bounded_body(check_response(response, runner_status_error)?, MAX_PAGE_RESPONSE_BYTES).await?;
+    decode_response(&body, "plugin runner page response invalid", |result| {
+        valid_page_response(result, request.limit)
+    })
 }
 
 pub(crate) async fn replay(request: &ReplayRequest<'_>) -> S3Result<ReplayReceipt> {
@@ -384,27 +295,39 @@ async fn replay_at(request: &ReplayRequest<'_>, path: &'static str) -> S3Result<
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()
-        .await
-        .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"))?;
+        .await;
+    let body = bounded_body(check_response(response, replay_status_error)?, MAX_RECEIPT_BYTES).await?;
+    decode_response(&body, "plugin runner replay receipt invalid", |result| {
+        valid_replay_receipt(result, request.deadline_unix_micros)
+    })
+}
 
+fn check_response(
+    response: reqwest::Result<reqwest::Response>,
+    status_error: fn(StatusCode) -> S3Error,
+) -> S3Result<reqwest::Response> {
+    let response = response.map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"))?;
     match response.status() {
-        StatusCode::OK => {
-            let body = bounded_body(response, MAX_RECEIPT_BYTES).await?;
-            let result: ReplayReceipt = serde_json::from_slice(&body)
-                .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner replay receipt invalid"))?;
-            if !valid_replay_receipt(&result, request.deadline_unix_micros) {
-                return Err(s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner replay receipt invalid"));
-            }
-            Ok(result)
-        }
-        status => Err(replay_status_error(status)),
+        StatusCode::OK => Ok(response),
+        status => Err(status_error(status)),
     }
 }
 
-fn cancel_status_error(status: StatusCode) -> S3Error {
+fn decode_response<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    invalid_message: &'static str,
+    valid: impl FnOnce(&T) -> bool,
+) -> S3Result<T> {
+    let invalid = || s3::error(S3ErrorCode::ServiceUnavailable, invalid_message);
+    let result = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if !valid(&result) {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+fn runner_status_error(status: StatusCode) -> S3Error {
     match status {
-        StatusCode::NOT_FOUND => s3::error(S3ErrorCode::NoSuchKey, "plugin run not found"),
-        StatusCode::CONFLICT => s3::error(S3ErrorCode::OperationAborted, "plugin run cannot be cancelled"),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             s3::error(S3ErrorCode::AccessDenied, "plugin runner rejected request")
         }
@@ -412,6 +335,36 @@ fn cancel_status_error(status: StatusCode) -> S3Error {
             s3::error(S3ErrorCode::InvalidRequest, "plugin runner rejected request")
         }
         _ => s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"),
+    }
+}
+
+fn submit_status_error(status: StatusCode) -> S3Error {
+    match status {
+        StatusCode::CONFLICT => s3::error(S3ErrorCode::InvalidRequest, "idempotency key conflicts with existing job"),
+        _ => runner_status_error(status),
+    }
+}
+
+fn lookup_status_error(status: StatusCode) -> S3Error {
+    match status {
+        StatusCode::NOT_FOUND => s3::error(S3ErrorCode::NoSuchKey, "plugin run not found"),
+        _ => runner_status_error(status),
+    }
+}
+
+fn cancel_status_error(status: StatusCode) -> S3Error {
+    match status {
+        StatusCode::NOT_FOUND => s3::error(S3ErrorCode::NoSuchKey, "plugin run not found"),
+        StatusCode::CONFLICT => s3::error(S3ErrorCode::OperationAborted, "plugin run cannot be cancelled"),
+        _ => runner_status_error(status),
+    }
+}
+
+fn replay_status_error(status: StatusCode) -> S3Error {
+    match status {
+        StatusCode::NOT_FOUND => s3::error(S3ErrorCode::NoSuchKey, "plugin run not found"),
+        StatusCode::CONFLICT => s3::error(S3ErrorCode::OperationAborted, "plugin run cannot be replayed"),
+        _ => runner_status_error(status),
     }
 }
 
@@ -479,20 +432,6 @@ fn valid_replay_receipt(receipt: &ReplayReceipt, requested_deadline: i64) -> boo
         && !receipt.run_id.is_nil()
         && literal(&receipt.pool)
         && receipt.deadline_unix_micros == requested_deadline
-}
-
-fn replay_status_error(status: StatusCode) -> S3Error {
-    match status {
-        StatusCode::NOT_FOUND => s3::error(S3ErrorCode::NoSuchKey, "plugin run not found"),
-        StatusCode::CONFLICT => s3::error(S3ErrorCode::OperationAborted, "plugin run cannot be replayed"),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            s3::error(S3ErrorCode::AccessDenied, "plugin runner rejected request")
-        }
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            s3::error(S3ErrorCode::InvalidRequest, "plugin runner rejected request")
-        }
-        _ => s3::error(S3ErrorCode::ServiceUnavailable, "plugin runner unavailable"),
-    }
 }
 
 static RUNNER_CLIENT: tokio::sync::Mutex<RunnerClientCache> = tokio::sync::Mutex::const_new(RunnerClientCache(None));
