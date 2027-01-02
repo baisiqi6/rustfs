@@ -30,6 +30,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf as _, Bytes};
+use csv_core::ReadRecordResult;
 use datafusion::{
     arrow::{csv, datatypes::SchemaRef, error::ArrowError, json, record_batch::RecordBatch},
     catalog::Session,
@@ -54,7 +55,10 @@ use datafusion::{
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use rustfs_s3select_api::QueryResult;
 
-use super::json_document_table::json_decoder_layout;
+use super::{
+    json_document_table::json_decoder_layout,
+    schema_inference::{UTF8_BOM, csv_core_reader},
+};
 
 /// Input bytes of complete records after which a batch is flushed. Records are
 /// capped at 1 MiB upstream, so a batch holds at most this plus one record.
@@ -76,7 +80,7 @@ const CSV_DECODER_PER_COLUMN_METADATA_BYTES: usize = 256;
 /// The record syntax of a CSV or JSON Lines object.
 #[derive(Clone, Debug)]
 pub(super) enum DelimitedFormat {
-    Csv(Box<CsvOptions>),
+    Csv { options: Box<CsvOptions>, ignore_header: bool },
     JsonLines,
 }
 
@@ -228,7 +232,7 @@ impl FileSource for DelimitedSource {
 
     fn file_type(&self) -> &str {
         match self.format {
-            DelimitedFormat::Csv(_) => "csv",
+            DelimitedFormat::Csv { .. } => "csv",
             DelimitedFormat::JsonLines => "json",
         }
     }
@@ -240,8 +244,8 @@ impl FileSource for DelimitedSource {
 
     fn fmt_extra(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         match (t, &self.format) {
-            (DisplayFormatType::Default | DisplayFormatType::Verbose, DelimitedFormat::Csv(options)) => {
-                write!(f, ", has_header={}", csv_has_header(options))
+            (DisplayFormatType::Default | DisplayFormatType::Verbose, DelimitedFormat::Csv { options, ignore_header }) => {
+                write!(f, ", has_header={}", csv_has_header(options) || *ignore_header)
             }
             _ => Ok(()),
         }
@@ -305,11 +309,17 @@ fn csv_has_header(options: &CsvOptions) -> bool {
 }
 
 /// Mirrors what DataFusion's `CsvSource` passes to Arrow for these options.
-fn csv_decoder(options: &CsvOptions, schema: SchemaRef, projection: &[usize], batch_size: usize) -> csv::reader::Decoder {
+fn csv_decoder(
+    options: &CsvOptions,
+    ignore_header: bool,
+    schema: SchemaRef,
+    projection: &[usize],
+    batch_size: usize,
+) -> csv::reader::Decoder {
     let mut builder = csv::ReaderBuilder::new(schema)
         .with_delimiter(options.delimiter)
         .with_batch_size(batch_size)
-        .with_header(csv_has_header(options))
+        .with_header(csv_has_header(options) && !ignore_header)
         .with_quote(options.quote)
         .with_truncated_rows(options.truncated_rows.unwrap_or(false))
         .with_projection(projection.to_vec());
@@ -355,6 +365,72 @@ enum CsvPosition {
     Record,
 }
 
+/// Discards one logical CSV record without buffering its fields or enforcing the data schema width.
+struct IgnoredCsvHeader {
+    reader: Box<csv_core::Reader>,
+    bom_state: u8,
+}
+
+impl IgnoredCsvHeader {
+    fn new(options: &CsvOptions) -> Self {
+        Self {
+            reader: Box::new(csv_core_reader(options)),
+            bom_state: 0,
+        }
+    }
+
+    fn consume(&mut self, buf: &[u8]) -> (usize, bool) {
+        let mut consumed = 0;
+        // csv-core only recognizes a BOM when all three bytes arrive together.
+        while self.bom_state < 3 && consumed < buf.len() {
+            let matched = usize::from(self.bom_state);
+            if buf[consumed] == UTF8_BOM[matched] {
+                self.bom_state += 1;
+                consumed += 1;
+            } else {
+                if matched > 0 {
+                    self.read_header(&UTF8_BOM[..matched]);
+                }
+                self.bom_state = 4;
+            }
+        }
+        if consumed == buf.len() {
+            return (consumed, false);
+        }
+        if self.bom_state == 3 {
+            self.bom_state = 4;
+            // The first BOM was already removed. Prevent csv-core stripping a second one.
+            if buf[consumed..].starts_with(UTF8_BOM) {
+                let (read, finished) = self.read_header(&buf[consumed..consumed + 1]);
+                consumed += read;
+                if finished {
+                    return (consumed, true);
+                }
+            }
+        }
+        let (read, finished) = self.read_header(&buf[consumed..]);
+        (consumed + read, finished)
+    }
+
+    fn read_header(&mut self, buf: &[u8]) -> (usize, bool) {
+        let mut consumed = 0;
+        let mut output = [0u8; 4096];
+        let mut ends = [0usize; 64];
+        loop {
+            let (result, read, _, _) = self.reader.read_record(&buf[consumed..], &mut output, &mut ends);
+            consumed += read;
+            match result {
+                ReadRecordResult::Record | ReadRecordResult::End => return (consumed, true),
+                ReadRecordResult::InputEmpty => return (consumed, false),
+                ReadRecordResult::OutputFull | ReadRecordResult::OutputEndsFull if consumed == buf.len() => {
+                    return (consumed, false);
+                }
+                ReadRecordResult::OutputFull | ReadRecordResult::OutputEndsFull => {}
+            }
+        }
+    }
+}
+
 enum RecordDecoder {
     Csv {
         decoder: Box<csv::reader::Decoder>,
@@ -363,6 +439,8 @@ enum RecordDecoder {
         comment: Option<u8>,
         quote: u8,
         escape: Option<u8>,
+        skip_header: Option<IgnoredCsvHeader>,
+        prime_data_bom: bool,
         header_pending: bool,
         in_header_quotes: bool,
         header_escaped: bool,
@@ -381,15 +459,17 @@ impl RecordDecoder {
         requested_batch_size: usize,
     ) -> DFResult<(Self, usize, usize)> {
         match format {
-            DelimitedFormat::Csv(options) => {
+            DelimitedFormat::Csv { options, ignore_header } => {
                 let (batch_size, reservation) = csv_decoder_layout(schema.fields().len(), requested_batch_size)?;
                 let decoder = Self::Csv {
-                    decoder: Box::new(csv_decoder(options, Arc::clone(schema), projection, batch_size)),
+                    decoder: Box::new(csv_decoder(options, *ignore_header, Arc::clone(schema), projection, batch_size)),
                     terminator: options.terminator,
                     comment: options.comment,
                     quote: options.quote,
                     escape: options.escape,
-                    header_pending: csv_has_header(options),
+                    skip_header: ignore_header.then(|| IgnoredCsvHeader::new(options)),
+                    prime_data_bom: *ignore_header,
+                    header_pending: csv_has_header(options) && !*ignore_header,
                     in_header_quotes: false,
                     header_escaped: false,
                     position: CsvPosition::RecordStart,
@@ -436,15 +516,37 @@ impl RecordDecoder {
                 comment,
                 quote,
                 escape,
+                skip_header,
+                prime_data_bom,
                 header_pending,
                 in_header_quotes,
                 header_escaped,
                 position,
                 ..
             } => {
+                if let Some(skipper) = skip_header {
+                    if buf.is_empty() {
+                        *skip_header = None;
+                        return Ok(0);
+                    }
+                    let (consumed, finished) = skipper.consume(buf);
+                    if finished {
+                        *skip_header = None;
+                    }
+                    if consumed > 0 {
+                        return Ok(consumed);
+                    }
+                }
+                let decode_buf = if *prime_data_bom && !buf.is_empty() {
+                    *prime_data_bom = false;
+                    // Arrow's fresh reader must preserve a BOM belonging to the first data field.
+                    if buf.starts_with(UTF8_BOM) { &buf[..1] } else { buf }
+                } else {
+                    buf
+                };
                 let capacity = decoder.capacity();
-                let decoded = decoder.decode(buf)?;
-                let line = &buf[..decoded];
+                let decoded = decoder.decode(decode_buf)?;
+                let line = &decode_buf[..decoded];
                 let Some(&last) = line.last() else {
                     return Ok(decoded);
                 };
@@ -727,7 +829,10 @@ mod tests {
     }
 
     fn csv_format(options: CsvOptions) -> DelimitedFormat {
-        DelimitedFormat::Csv(Box::new(options))
+        DelimitedFormat::Csv {
+            options: Box::new(options),
+            ignore_header: false,
+        }
     }
 
     fn csv_options(has_header: bool) -> CsvOptions {
@@ -735,6 +840,127 @@ mod tests {
             has_header: Some(has_header),
             ..Default::default()
         }
+    }
+
+    async fn decode_ignored_csv(input: &[u8], options: CsvOptions, columns: usize, chunk_width: usize) -> Vec<RecordBatch> {
+        let schema = utf8_schema(&["_1", "_2", "_3"][..columns]);
+        let format = DelimitedFormat::Csv {
+            options: Box::new(options),
+            ignore_header: true,
+        };
+        let projection = (0..columns).collect::<Vec<_>>();
+        let (decoder, batch_size, decoder_reservation) =
+            RecordDecoder::try_new(&format, &schema, &projection, 8192).expect("CSV decoder");
+        let (context, _) = session(8 * MIB);
+        let reservation = MemoryConsumer::new("ignored header test").register(&context.runtime_env().memory_pool);
+        reservation.try_resize(decoder_reservation).expect("decoder reservation");
+        let chunks = input
+            .chunks(chunk_width)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let stream = DelimitedBatchStream {
+            input: futures::stream::iter(chunks).boxed(),
+            current: Bytes::new(),
+            decoder,
+            reservation,
+            decoder_reservation,
+            batch_size,
+            batch_bytes: MIB / 4,
+            row_bytes: 0,
+            pending_bytes: 0,
+            reserved_bytes: 0,
+            input_finished: false,
+            done: false,
+        };
+        stream
+            .try_collect()
+            .await
+            .expect("ignored header must not be decoded as data")
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_header_is_skipped_across_chunk_boundaries() {
+        let cases = [
+            ("Report Title\nalice,30,eng\n", 3, None, None),
+            ("h1,h2\nalice,30,eng\n", 3, None, None),
+            ("h1,h2,h3,h4\nalice,30\n", 2, None, None),
+            ("h1,h2\nalice", 1, None, None),
+            ("24\"\nalice,30,eng\n", 3, None, None),
+            ("\"Report \"\"Title\"\"\ncontinued\"\nalice,30,eng\n", 3, None, None),
+            ("\"Report \\\"Title\ncontinued\"\nalice,30,eng\n", 3, None, Some(b'\\')),
+            ("\u{feff}# leading\n\nTitle\n# middle\n\nalice,30,eng\n", 3, None, None),
+            ("\u{feff}\u{feff}# title\nalice,30,eng\n", 3, None, None),
+            ("，# title\nalice,30,eng\n", 3, None, None),
+            ("Title\ralice,30,eng\n", 3, None, None),
+            ("Title\r\nalice,30,eng\r\n", 3, None, None),
+            ("Title;alice,30,eng;", 3, Some(b';'), None),
+        ];
+        for (input, columns, terminator, escape) in cases {
+            for width in [1, 6, input.len()] {
+                let options = CsvOptions {
+                    comment: Some(b'#'),
+                    terminator,
+                    escape,
+                    ..csv_options(false)
+                };
+                let batches = decode_ignored_csv(input.as_bytes(), options, columns, width).await;
+                for (column, value) in ["alice", "30", "eng"][..columns].iter().enumerate() {
+                    assert_eq!(strings(&batches, column), [Some((*value).to_owned())], "input={input:?}, width={width}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_header_preserves_bom_at_start_of_data() {
+        let cases = [
+            ("Title\n\u{feff}alice,30,eng\n", vec!["\u{feff}alice", "30", "eng"]),
+            // csv-core discards the closing quote before x in the permissively parsed field.
+            ("Title\n\u{feff}\",\"a,b\"x\"\n", vec!["\u{feff}\"", "a,bx\""]),
+            ("Title\n\u{feff}\",\"a,b\"\"x\"\"\"\n", vec!["\u{feff}\"", "a,b\"x\""]),
+            ("Title\r\u{feff}alice,30,eng\n", vec!["\u{feff}alice", "30", "eng"]),
+            ("Title\n\u{feff}", vec!["\u{feff}"]),
+            ("Title\n\u{feff}#not_comment,30,eng\n", vec!["\u{feff}#not_comment", "30", "eng"]),
+        ];
+        for (input, expected) in cases {
+            for width in [1, 2, 3, 6, input.len()] {
+                let options = CsvOptions {
+                    comment: Some(b'#'),
+                    ..csv_options(false)
+                };
+                let batches = decode_ignored_csv(input.as_bytes(), options, expected.len(), width).await;
+                for (column, value) in expected.iter().enumerate() {
+                    assert_eq!(strings(&batches, column), [Some((*value).to_owned())], "input={input:?}, width={width}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_header_only_and_empty_input_produce_no_rows() {
+        for (input, columns) in [
+            ("Report Title\n", 1),
+            ("Report Title", 1),
+            ("Title\n\n# trailing\n", 1),
+            ("", 0),
+            ("\u{feff}", 0),
+        ] {
+            let options = CsvOptions {
+                comment: Some(b'#'),
+                ..csv_options(false)
+            };
+            let batches = decode_ignored_csv(input.as_bytes(), options, columns, 1).await;
+            assert!(batches.is_empty(), "input={input:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_header_does_not_accumulate_decoder_memory() {
+        let input = format!("{}{}\nalice,30,eng\n", "x".repeat(3 * MIB), ",title".repeat(80));
+        let batches = decode_ignored_csv(input.as_bytes(), csv_options(false), 3, DECODE_STEP_BYTES).await;
+        assert_eq!(strings(&batches, 0), [Some("alice".to_owned())]);
+        assert_eq!(strings(&batches, 1), [Some("30".to_owned())]);
+        assert_eq!(strings(&batches, 2), [Some("eng".to_owned())]);
     }
 
     async fn collect(context: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {

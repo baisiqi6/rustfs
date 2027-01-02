@@ -14,7 +14,6 @@
 
 use std::{
     future::Future,
-    ops::Deref,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -463,10 +462,10 @@ impl SimpleQueryDispatcher {
         let path = format!("s3://{}/{}", self.input.bucket, self.input.key);
         let table_path = ListingTableUrl::parse(path)?;
         let mut csv_format = None;
-        let (format, need_rename_volume_name, need_ignore_volume_name) =
+        let (format, need_rename_volume_name, ignore_header) =
             if let Some(csv) = self.input.request.input_serialization.csv.as_ref() {
                 let mut need_rename_volume_name = false;
-                let mut need_ignore_volume_name = false;
+                let mut ignore_header = false;
                 let mut file_format = CsvFormat::default()
                     .with_schema_infer_max_rec(0)
                     .with_comment(
@@ -495,9 +494,9 @@ impl SimpleQueryDispatcher {
                             file_format = file_format.with_has_header(false);
                             need_rename_volume_name = true;
                         } else if *info == *IGNORE {
-                            file_format = file_format.with_has_header(true);
+                            file_format = file_format.with_has_header(false);
                             need_rename_volume_name = true;
-                            need_ignore_volume_name = true;
+                            ignore_header = true;
                         } else if *info == *USE {
                             file_format = file_format.with_has_header(true);
                         } else {
@@ -526,13 +525,15 @@ impl SimpleQueryDispatcher {
                         .with_newlines_in_values(true);
                 }
                 let options = file_format.options().clone();
-                let mut inference_options = options.clone();
-                if need_ignore_volume_name {
-                    // Infer positional names before ignored header names can be merged.
-                    inference_options.has_header = Some(false);
-                }
-                csv_format = Some(CsvFormat::default().with_options(inference_options));
-                (DelimitedFormat::Csv(Box::new(options)), need_rename_volume_name, need_ignore_volume_name)
+                csv_format = Some(CsvFormat::default().with_options(options.clone()));
+                (
+                    DelimitedFormat::Csv {
+                        options: Box::new(options),
+                        ignore_header,
+                    },
+                    need_rename_volume_name,
+                    ignore_header,
+                )
             } else if self.input.request.input_serialization.json.is_some() {
                 (DelimitedFormat::JsonLines, false, false)
             } else {
@@ -542,7 +543,7 @@ impl SimpleQueryDispatcher {
         let store = session.inner().runtime_env().object_store(table_path.object_store())?;
         let boundary = csv_format
             .as_ref()
-            .map(PrefixBoundary::csv)
+            .map(|format| PrefixBoundary::csv(format, ignore_header))
             .unwrap_or_else(PrefixBoundary::json_lines);
         let prefix = read_schema_prefix(
             store
@@ -561,7 +562,7 @@ impl SimpleQueryDispatcher {
             .try_resize(prefix.bytes.capacity() + prefix.bytes.len().saturating_mul(16))?;
         let resolve_schema = run_planning_worker(tracker, "schema inference", move || {
             let schema = if let Some(format) = csv_format {
-                infer_csv_schema(&prefix.bytes, &format)?
+                infer_csv_schema(&prefix, &format)?
             } else {
                 Arc::new(
                     json_lines_schema::infer_schema(&prefix.bytes, DEFAULT_SCHEMA_INFER_MAX_RECORD)
@@ -575,17 +576,7 @@ impl SimpleQueryDispatcher {
         let schema = if need_rename_volume_name {
             let mut new_fields = Vec::new();
             for (i, field) in resolve_schema.fields().iter().enumerate() {
-                let f_name = field.name();
-                let mut_field = field.deref().clone();
-                if need_ignore_volume_name {
-                    let re_name = format!("_{}", i + 1);
-                    new_fields.push(mut_field.with_name(re_name));
-                } else if f_name.starts_with("column_") {
-                    let re_name = f_name.replace("column_", "_");
-                    new_fields.push(mut_field.with_name(re_name));
-                } else {
-                    new_fields.push(mut_field);
-                }
+                new_fields.push(field.as_ref().clone().with_name(format!("_{}", i + 1)));
             }
             Arc::new(Schema::new(new_fields).with_metadata(resolve_schema.metadata().clone()))
         } else {
@@ -969,7 +960,7 @@ mod tests {
     use futures::{StreamExt, TryStreamExt, stream};
     use rustfs_s3select_api::request::{
         CsvInput, CsvOutput, ExpressionType, FileHeaderInfo, InputSerialization, JsonInput, JsonOutput, JsonType,
-        OutputSerialization, ParquetInput, SelectObjectContentInput, SelectObjectContentRequest,
+        OutputSerialization, ParquetInput, ScanRange, SelectObjectContentInput, SelectObjectContentRequest,
     };
     use rustfs_s3select_api::{
         QueryError, QueryResult, SelectError,
@@ -1969,6 +1960,177 @@ mod tests {
             &[("alice", "30")],
         )
         .await;
+    }
+
+    async fn production_csv_query(input: SelectObjectContentInput, data: &str) -> (Vec<String>, Vec<Vec<String>>) {
+        let env = snapshot_test_env().await;
+        env.put_object_bytes(&input.bucket, &input.key, data.as_bytes().to_vec())
+            .await;
+        let snapshot = env.prepare_select_object_snapshot(&input.bucket, &input.key).await;
+        let sql = input.request.expression.clone();
+        let input = Arc::new(input);
+        let dispatcher = production_dispatcher(Arc::clone(&input));
+        let query = Query::new_with_snapshot(QueryContext { input }, sql, snapshot);
+        let output = dispatcher.execute_query(&query).await.expect("execute CSV query");
+        let names = output.schema().fields().iter().map(|field| field.name().clone()).collect();
+        let batches = output.chunk_result().await.expect("collect CSV rows");
+        let rows = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| array_value_to_string(column, row).expect("display CSV value"))
+                        .collect()
+                })
+            })
+            .collect();
+        (names, rows)
+    }
+
+    #[tokio::test]
+    async fn production_csv_ignore_infers_jagged_data_rows() {
+        let cases = [
+            (
+                "Report Title\nalice,30,eng\nbob,25,ops\n",
+                None,
+                None,
+                false,
+                vec![vec!["alice", "30", "eng"], vec!["bob", "25", "ops"]],
+            ),
+            ("h1,h2\nalice,30,eng\n", None, None, false, vec![vec!["alice", "30", "eng"]]),
+            ("h1,h2,h3,h4\nalice,30\n", None, None, false, vec![vec!["alice", "30"]]),
+            ("24\"\nalice,30,eng\n", None, None, false, vec![vec!["alice", "30", "eng"]]),
+            (
+                "# c1\nReport Title\n# c2\nalice,30,eng\n",
+                Some("#"),
+                None,
+                false,
+                vec![vec!["alice", "30", "eng"]],
+            ),
+            (
+                "\u{feff}Report Title\nalice,30,eng\n",
+                None,
+                None,
+                false,
+                vec![vec!["alice", "30", "eng"]],
+            ),
+            ("Report Title\r\nalice,30,eng\r\n", None, None, false, vec![vec!["alice", "30", "eng"]]),
+            ("Report Title\ralice,30,eng\r", None, None, false, vec![vec!["alice", "30", "eng"]]),
+            ("Report Title;alice,30,eng;", None, Some(";"), false, vec![vec!["alice", "30", "eng"]]),
+            ("\"Report\nTitle\"\nalice,30,eng\n", None, None, true, vec![vec!["alice", "30", "eng"]]),
+        ];
+        const BUCKET: &str = "select-ignore-jagged";
+        snapshot_test_env().await.make_bucket(BUCKET, false).await;
+        for (index, (data, comment, terminator, quoted, expected)) in cases.into_iter().enumerate() {
+            let mut input = test_input();
+            input.bucket = BUCKET.to_owned();
+            input.key = format!("case-{index}.csv");
+            let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
+            csv.file_header_info = Some(FileHeaderInfo::IGNORE);
+            csv.comments = comment.map(str::to_owned);
+            csv.record_delimiter = terminator.map(str::to_owned);
+            csv.allow_quoted_record_delimiter = Some(quoted);
+            let (names, rows) = production_csv_query(input, data).await;
+            assert_eq!(names, (1..=expected[0].len()).map(|i| format!("_{i}")).collect::<Vec<_>>());
+            assert_eq!(rows, expected, "fixture={index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn production_csv_ignore_preserves_bom_at_start_of_data() {
+        let commas = ",".repeat(1024);
+        let adversarial = format!("Title\n\u{feff}\",\"{commas}\"x\"\n");
+        let cases = [
+            (adversarial.as_str(), vec!["\u{feff}\"".to_owned(), format!("{commas}x\"")]),
+            (
+                "Title\n\u{feff}alice,30,eng\n",
+                vec!["\u{feff}alice".to_owned(), "30".to_owned(), "eng".to_owned()],
+            ),
+        ];
+        const BUCKET: &str = "select-ignore-data-bom";
+        snapshot_test_env().await.make_bucket(BUCKET, false).await;
+        for (index, (data, expected)) in cases.into_iter().enumerate() {
+            let mut input = test_input();
+            input.bucket = BUCKET.to_owned();
+            input.key = format!("case-{index}.csv");
+            let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
+            csv.file_header_info = Some(FileHeaderInfo::IGNORE);
+            let (names, rows) = production_csv_query(input, data).await;
+            assert_eq!(names, (1..=expected.len()).map(|i| format!("_{i}")).collect::<Vec<_>>());
+            assert_eq!(rows, [expected], "fixture={index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn production_csv_ignore_header_only_and_empty_objects() {
+        const BUCKET: &str = "select-ignore-empty";
+        snapshot_test_env().await.make_bucket(BUCKET, false).await;
+        for (index, data) in ["Report Title\n", "Report Title", "", "\u{feff}"].into_iter().enumerate() {
+            let mut statements = vec!["SELECT * FROM S3Object", "SELECT count(*) FROM S3Object"];
+            if index < 2 {
+                statements.push("SELECT _1 FROM S3Object");
+            }
+            for (statement, sql) in statements.into_iter().enumerate() {
+                let mut input = test_input();
+                input.bucket = BUCKET.to_owned();
+                input.key = format!("case-{index}-{statement}.csv");
+                input.request.expression = sql.to_owned();
+                let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
+                csv.file_header_info = Some(FileHeaderInfo::IGNORE);
+                let (names, rows) = production_csv_query(input, data).await;
+                if sql == "SELECT count(*) FROM S3Object" {
+                    assert_eq!(rows, [vec!["0"]], "input={data:?}");
+                } else {
+                    assert!(rows.is_empty(), "input={data:?}, sql={sql}");
+                    assert_eq!(names, if index < 2 { vec!["_1"] } else { vec![] });
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn production_csv_ignore_scan_range_keeps_selected_data_rows() {
+        const BUCKET: &str = "select-ignore-scan-range";
+        snapshot_test_env().await.make_bucket(BUCKET, false).await;
+        let data = "Report Title\nalice,30,eng\nbob,25,ops\n";
+        for (index, start, expected) in [
+            (0, "Report Title\n".len(), vec![vec!["alice", "30", "eng"], vec!["bob", "25", "ops"]]),
+            (1, "Report Title\nalice,30,eng\n".len(), vec![vec!["bob", "25", "ops"]]),
+        ] {
+            let mut input = test_input();
+            input.bucket = BUCKET.to_owned();
+            input.key = format!("case-{index}.csv");
+            let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
+            csv.file_header_info = Some(FileHeaderInfo::IGNORE);
+            input.request.scan_range = Some(ScanRange {
+                start: Some(i64::try_from(start).expect("scan start")),
+                end: None,
+            });
+            let (names, rows) = production_csv_query(input, data).await;
+            assert_eq!(names, ["_1", "_2", "_3"]);
+            assert_eq!(rows, expected, "scan start={start}");
+        }
+    }
+
+    #[tokio::test]
+    async fn production_csv_use_and_none_keep_existing_header_semantics() {
+        const BUCKET: &str = "select-use-none-control";
+        snapshot_test_env().await.make_bucket(BUCKET, false).await;
+        for (header, expected_names, expected_rows) in [
+            (FileHeaderInfo::USE, ["name", "age"], vec![vec!["alice", "30"]]),
+            (FileHeaderInfo::NONE, ["_1", "_2"], vec![vec!["name", "age"], vec!["alice", "30"]]),
+        ] {
+            let mut input = test_input();
+            input.bucket = BUCKET.to_owned();
+            input.key = format!("{}.csv", header.as_str().to_ascii_lowercase());
+            let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
+            csv.file_header_info = Some(header);
+            let (names, rows) = production_csv_query(input, "name,age\nalice,30\n").await;
+            assert_eq!(names, expected_names);
+            assert_eq!(rows, expected_rows);
+        }
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ use datafusion::{
         csv::reader::Format,
         datatypes::{DataType, Schema, SchemaRef},
     },
+    common::config::CsvOptions,
     datasource::file_format::{DEFAULT_SCHEMA_INFER_MAX_RECORD, csv::CsvFormat},
     error::{DataFusionError, Result},
     execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation},
@@ -29,15 +30,38 @@ use rustfs_s3select_api::query::session::MAX_SELECT_COLUMNS;
 use std::sync::Arc;
 
 pub(super) const MAX_SCHEMA_PREFIX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const UTF8_BOM: &[u8; 3] = b"\xef\xbb\xbf";
 
 pub(super) struct SchemaPrefix {
     pub bytes: Vec<u8>,
     pub reservation: MemoryReservation,
+    pub header_skipped: bool,
 }
 
 pub(super) enum PrefixBoundary {
-    JsonLines { records: usize, line_start: usize },
-    Csv { reader: Box<Reader>, fields: usize },
+    JsonLines {
+        records: usize,
+        line_start: usize,
+    },
+    Csv {
+        reader: Box<Reader>,
+        fields: usize,
+        skip_header: bool,
+        data_offset: usize,
+    },
+}
+
+pub(super) fn csv_core_reader(options: &CsvOptions) -> Reader {
+    let mut builder = ReaderBuilder::new();
+    builder
+        .delimiter(options.delimiter)
+        .quote(options.quote)
+        .escape(options.escape)
+        .comment(options.comment);
+    if let Some(terminator) = options.terminator {
+        builder.terminator(Terminator::Any(terminator));
+    }
+    builder.build()
 }
 
 impl PrefixBoundary {
@@ -48,20 +72,12 @@ impl PrefixBoundary {
         }
     }
 
-    pub fn csv(format: &CsvFormat) -> Self {
-        let options = format.options();
-        let mut builder = ReaderBuilder::new();
-        builder
-            .delimiter(options.delimiter)
-            .quote(options.quote)
-            .escape(options.escape)
-            .comment(options.comment);
-        if let Some(terminator) = options.terminator {
-            builder.terminator(Terminator::Any(terminator));
-        }
+    pub fn csv(format: &CsvFormat, skip_header: bool) -> Self {
         Self::Csv {
-            reader: Box::new(builder.build()),
+            reader: Box::new(csv_core_reader(format.options())),
             fields: 0,
+            skip_header,
+            data_offset: 0,
         }
     }
 
@@ -89,7 +105,12 @@ impl PrefixBoundary {
                 }
                 Ok((input.len(), false))
             }
-            Self::Csv { reader, fields } => {
+            Self::Csv {
+                reader,
+                fields,
+                skip_header,
+                data_offset,
+            } => {
                 let mut consumed = 0;
                 let mut output = [0u8; 8192];
                 let mut ends = [0usize; MAX_SELECT_COLUMNS + 1];
@@ -104,6 +125,17 @@ impl PrefixBoundary {
                         ));
                     }
                     match result {
+                        ReadRecordResult::Record if *skip_header => {
+                            *data_offset = prefix.len() - input.len() + consumed;
+                            *skip_header = false;
+                            *fields = 0;
+                            if input.is_empty() {
+                                return Ok((consumed, true));
+                            }
+                            if consumed == input.len() {
+                                return Ok((consumed, false));
+                            }
+                        }
                         ReadRecordResult::Record | ReadRecordResult::End => return Ok((consumed, true)),
                         ReadRecordResult::InputEmpty => return Ok((consumed, false)),
                         ReadRecordResult::OutputFull if consumed == input.len() => return Ok((consumed, false)),
@@ -120,9 +152,9 @@ impl PrefixBoundary {
     }
 }
 
-/// Reads only complete inference records. Hitting the byte bound with no
-/// complete record is an error; with at least one complete record the sample
-/// is cut there, exactly as a short object or the record count would cut it.
+/// Reads complete inference records within the prefix byte limit. JSON Lines
+/// can stop at an earlier complete record. CSV IGNORE samples the first data
+/// record, falling back to the header only at EOF when there are no data rows.
 pub(super) async fn read_schema_prefix(
     mut stream: BoxStream<'static, std::result::Result<Bytes, ObjectStoreError>>,
     memory_pool: &Arc<dyn MemoryPool>,
@@ -138,7 +170,8 @@ pub(super) async fn read_schema_prefix(
     };
     let mut bytes = Vec::new();
     let mut parsed = 0;
-    while let Some(chunk) = stream.next().await.transpose()? {
+    let mut finished = false;
+    'read: while let Some(chunk) = stream.next().await.transpose()? {
         let mut offset = 0;
         while offset < chunk.len() {
             let step_limit = match &boundary {
@@ -152,9 +185,8 @@ pub(super) async fn read_schema_prefix(
                     && *records > 0
                 {
                     bytes.truncate(*line_start);
-                    bytes.shrink_to_fit();
-                    reservation.try_resize(bytes.capacity())?;
-                    return Ok(SchemaPrefix { bytes, reservation });
+                    finished = true;
+                    break 'read;
                 }
                 return Err(prefix_limit_error());
             }
@@ -172,7 +204,7 @@ pub(super) async fn read_schema_prefix(
             // csv-core recognizes a BOM only when its three bytes arrive
             // together, but treats a BOM with no following bytes as EOF after
             // stripping it. Wait for data or the actual end of the stream.
-            if parsed == 0 && (bytes.len() < 3 || bytes.as_slice() == b"\xef\xbb\xbf") {
+            if parsed == 0 && (bytes.len() < UTF8_BOM.len() || bytes.as_slice() == UTF8_BOM) {
                 offset = end;
                 continue;
             }
@@ -181,24 +213,48 @@ pub(super) async fn read_schema_prefix(
             bytes.truncate(parsed);
             offset = end;
             if done {
-                bytes.shrink_to_fit();
-                reservation.try_resize(bytes.capacity())?;
-                return Ok(SchemaPrefix { bytes, reservation });
+                finished = true;
+                break 'read;
             }
         }
     }
-    if parsed < bytes.len() {
-        boundary.consume(&bytes[parsed..], &bytes, json_sample_limit)?;
+    if !finished && parsed < bytes.len() {
+        let (consumed, done) = boundary.consume(&bytes[parsed..], &bytes, json_sample_limit)?;
+        parsed += consumed;
+        bytes.truncate(parsed);
+        finished = done;
     }
-    boundary.consume(&[], &bytes, json_sample_limit)?;
-    Ok(SchemaPrefix { bytes, reservation })
+    if !finished {
+        boundary.consume(&[], &bytes, json_sample_limit)?;
+    }
+    let header_skipped = if let PrefixBoundary::Csv {
+        skip_header: false,
+        fields,
+        data_offset,
+        ..
+    } = &boundary
+        && *fields > 0
+        && *data_offset > 0
+    {
+        bytes.drain(..*data_offset);
+        true
+    } else {
+        false
+    };
+    bytes.shrink_to_fit();
+    reservation.try_resize(bytes.capacity())?;
+    Ok(SchemaPrefix {
+        bytes,
+        reservation,
+        header_skipped,
+    })
 }
 
 fn prefix_limit_error() -> DataFusionError {
     DataFusionError::ResourcesExhausted("S3 Select schema inference exceeds the 4 MiB prefix limit".to_owned())
 }
 
-pub(super) fn infer_csv_schema(bytes: &[u8], format: &CsvFormat) -> Result<SchemaRef> {
+pub(super) fn infer_csv_schema(prefix: &SchemaPrefix, format: &CsvFormat) -> Result<SchemaRef> {
     let options = format.options();
     let mut arrow = Format::default()
         .with_header(options.has_header.unwrap_or(false))
@@ -213,7 +269,15 @@ pub(super) fn infer_csv_schema(bytes: &[u8], format: &CsvFormat) -> Result<Schem
     if let Some(terminator) = options.terminator {
         arrow = arrow.with_terminator(terminator);
     }
-    let (schema, _) = arrow.infer_schema(bytes, Some(0))?;
+    let (schema, _) = if prefix.header_skipped && prefix.bytes.starts_with(UTF8_BOM) {
+        // The synthetic BOM and the real data BOM must arrive together, since
+        // csv-core treats a standalone initial BOM as EOF.
+        let boms = [*UTF8_BOM, *UTF8_BOM];
+        let reader = std::io::Read::chain(boms.as_flattened(), &prefix.bytes[UTF8_BOM.len()..]);
+        arrow.infer_schema(reader, Some(0))?
+    } else {
+        arrow.infer_schema(prefix.bytes.as_slice(), Some(0))?
+    };
     // Preserve CsvFormat's zero-record Utf8 inference and duplicate-header
     // merge semantics. Width has already been checked before Arrow allocation.
     let fields = schema
@@ -284,7 +348,7 @@ mod tests {
             let boundary = if json {
                 PrefixBoundary::json_lines()
             } else {
-                PrefixBoundary::csv(&CsvFormat::default())
+                PrefixBoundary::csv(&CsvFormat::default(), false)
             };
             let error = read_schema_prefix(stream::iter([Ok(Bytes::from(bytes))]).boxed(), &pool(), boundary)
                 .await
@@ -332,10 +396,10 @@ mod tests {
             .into_iter()
             .map(|byte| Ok(Bytes::from(vec![byte])))
             .collect::<Vec<_>>();
-        let prefix = read_schema_prefix(stream::iter(chunks).boxed(), &pool(), PrefixBoundary::csv(&format))
+        let prefix = read_schema_prefix(stream::iter(chunks).boxed(), &pool(), PrefixBoundary::csv(&format, false))
             .await
             .expect("quoted header");
-        let schema = infer_csv_schema(&prefix.bytes, &format).expect("schema");
+        let schema = infer_csv_schema(&prefix, &format).expect("schema");
         assert_eq!(schema.fields().len(), 2);
         assert_eq!(schema.field(1).name(), "second");
         assert!(!prefix.bytes.ends_with(b"value,2\n"));
@@ -345,7 +409,7 @@ mod tests {
     async fn bounded_csv_bom_prefix_waits_for_data_or_transport_eof() {
         let format = CsvFormat::default().with_has_header(true);
         let chunks = stream::iter([
-            Ok(Bytes::from_static(b"\xef\xbb\xbf")),
+            Ok(Bytes::from_static(UTF8_BOM)),
             Ok(Bytes::new()),
             Ok(Bytes::from_static(b"first,second\n")),
             Err(ObjectStoreError::Generic {
@@ -354,29 +418,172 @@ mod tests {
             }),
         ])
         .boxed();
-        let prefix = read_schema_prefix(chunks, &pool(), PrefixBoundary::csv(&format))
+        let prefix = read_schema_prefix(chunks, &pool(), PrefixBoundary::csv(&format, false))
             .await
             .expect("BOM-only chunks must not signal EOF");
-        assert_eq!(prefix.bytes, b"\xef\xbb\xbffirst,second\n");
-        let schema = infer_csv_schema(&prefix.bytes, &format).expect("header schema");
+        assert_eq!(prefix.bytes, [UTF8_BOM.as_slice(), b"first,second\n"].concat());
+        assert!(!prefix.header_skipped);
+        let schema = infer_csv_schema(&prefix, &format).expect("header schema");
         assert_eq!(schema.fields().len(), 2);
         assert_eq!(schema.field(0).name(), "first");
         assert_eq!(schema.field(1).name(), "second");
 
         let prefix = read_schema_prefix(
-            stream::iter([Ok(Bytes::from_static(b"\xef\xbb\xbf"))]).boxed(),
+            stream::iter([Ok(Bytes::from_static(UTF8_BOM))]).boxed(),
             &pool(),
-            PrefixBoundary::csv(&format),
+            PrefixBoundary::csv(&format, false),
         )
         .await
         .expect("a BOM-only object ends at real transport EOF");
-        assert_eq!(prefix.bytes, b"\xef\xbb\xbf");
-        assert!(
-            infer_csv_schema(&prefix.bytes, &format)
-                .expect("empty schema")
-                .fields()
-                .is_empty()
+        assert_eq!(prefix.bytes, UTF8_BOM.as_slice());
+        assert!(!prefix.header_skipped);
+        assert!(infer_csv_schema(&prefix, &format).expect("empty schema").fields().is_empty());
+    }
+
+    async fn ignored_csv_prefix(format: &CsvFormat, input: &[u8], chunk_width: usize) -> Result<SchemaPrefix> {
+        let chunks = input
+            .chunks(chunk_width)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        read_schema_prefix(stream::iter(chunks).boxed(), &pool(), PrefixBoundary::csv(format, true)).await
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_prefix_uses_first_data_record_width() {
+        let format = CsvFormat::default().with_has_header(false).with_comment(Some(b'#'));
+        let cases = [
+            ("Report Title\nalice,30,eng\nbob,25,ops\n", "alice,30,eng\n", 3),
+            ("h1,h2\nalice,30,eng\n", "alice,30,eng\n", 3),
+            ("h1,h2,h3,h4\nalice,30\n", "alice,30\n", 2),
+            ("\u{feff}# leading\n\n\"Report\nTitle\"\nalice,30,eng\n", "alice,30,eng\n", 3),
+            ("Title\ralice,30,eng\n", "alice,30,eng\n", 3),
+            ("h1,h2\nalice,30,eng", "alice,30,eng", 3),
+            ("h1,h2\nalice", "alice", 1),
+        ];
+        for (input, sample, columns) in cases {
+            for width in [1, 6, input.len()] {
+                let prefix = ignored_csv_prefix(&format, input.as_bytes(), width)
+                    .await
+                    .expect("first data record fits the prefix");
+                assert_eq!(prefix.bytes, sample.as_bytes(), "input={input:?}, width={width}");
+                assert_eq!(prefix.reservation.size(), prefix.bytes.capacity());
+                assert!(prefix.header_skipped);
+                let schema = infer_csv_schema(&prefix, &format).expect("data schema");
+                assert_eq!(schema.fields().len(), columns, "input={input:?}, width={width}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_prefix_preserves_bom_at_start_of_data() {
+        let format = CsvFormat::default().with_has_header(false).with_comment(Some(b'#'));
+        let adversarial = format!("Title\n\u{feff}\",\"{}\"x\"\n", ",".repeat(MAX_SELECT_COLUMNS));
+        let mut boundary = PrefixBoundary::csv(&format, true);
+        assert_eq!(
+            boundary
+                .consume(adversarial.as_bytes(), adversarial.as_bytes(), 0)
+                .expect("CSV boundary"),
+            (adversarial.len(), true)
         );
+        assert!(matches!(boundary, PrefixBoundary::Csv { fields: 2, .. }));
+
+        for (input, columns) in [
+            (adversarial.as_str(), 2),
+            ("Title\n\u{feff}alice,30,eng\n", 3),
+            ("Title\n\u{feff}#not_comment,30,eng\n", 3),
+            ("Title\n\u{feff}", 1),
+        ] {
+            for width in [1, 2, 3, 6, input.len()] {
+                let prefix = ignored_csv_prefix(&format, input.as_bytes(), width)
+                    .await
+                    .expect("data starting with BOM");
+                assert!(prefix.header_skipped);
+                assert_eq!(prefix.bytes, &input.as_bytes()["Title\n".len()..]);
+                let schema = infer_csv_schema(&prefix, &format).expect("data schema preserves BOM");
+                assert_eq!(schema.fields().len(), columns, "input={input:?}, width={width}");
+            }
+        }
+
+        let overwide = format!("Title\n\u{feff}v{}\n", ",v".repeat(MAX_SELECT_COLUMNS));
+        let error = ignored_csv_prefix(&format, overwide.as_bytes(), 6)
+            .await
+            .err()
+            .expect("data starting with BOM still obeys the column limit");
+        assert!(error.to_string().contains("1024 columns"), "{error}");
+    }
+
+    #[test]
+    fn ignored_csv_boundary_resets_fields_and_continues_after_bare_cr() {
+        let format = CsvFormat::default().with_has_header(false);
+        let mut boundary = PrefixBoundary::csv(&format, true);
+        let header = b"Title\r";
+        assert_eq!(boundary.consume(header, header, 0).expect("header boundary"), (header.len(), false));
+        let data = b"alice,30,eng\n";
+        let prefix = b"Title\ralice,30,eng\n";
+        assert_eq!(boundary.consume(data, prefix, 0).expect("data boundary"), (data.len(), true));
+        assert!(matches!(
+            boundary,
+            PrefixBoundary::Csv {
+                fields: 3,
+                skip_header: false,
+                data_offset: 6,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_prefix_keeps_header_only_schema_fallback() {
+        let format = CsvFormat::default().with_has_header(false).with_comment(Some(b'#'));
+        for (input, columns) in [
+            ("Report Title\n", 1),
+            ("Report Title", 1),
+            ("h1,h2\n\n# trailing\n\n", 2),
+            ("# leading\nh1,h2\n", 2),
+            ("", 0),
+            ("\u{feff}", 0),
+        ] {
+            for width in [1, 64] {
+                let prefix = ignored_csv_prefix(&format, input.as_bytes(), width)
+                    .await
+                    .expect("header-only prefix");
+                assert_eq!(prefix.bytes, input.as_bytes());
+                assert_eq!(prefix.reservation.size(), prefix.bytes.capacity());
+                assert!(!prefix.header_skipped);
+                let schema = infer_csv_schema(&prefix, &format).expect("fallback schema");
+                assert_eq!(schema.fields().len(), columns, "input={input:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_csv_prefix_limits_each_record_and_total_bytes() {
+        let format = CsvFormat::default().with_has_header(false);
+        let wide = vec!["v"; MAX_SELECT_COLUMNS + 1].join(",");
+        for input in [format!("{wide}\na,b\n"), format!("Title\n{wide}")] {
+            let error = ignored_csv_prefix(&format, input.as_bytes(), 64)
+                .await
+                .err()
+                .expect("overwide CSV record must be rejected");
+            assert!(error.to_string().contains("1024 columns"), "{error}");
+        }
+
+        let row = vec!["v"; 600].join(",");
+        let input = format!("{row}\n{row}\n");
+        let prefix = ignored_csv_prefix(&format, input.as_bytes(), input.len())
+            .await
+            .expect("column budget resets between records");
+        assert_eq!(prefix.bytes, format!("{row}\n").as_bytes());
+        assert_eq!(infer_csv_schema(&prefix, &format).expect("schema").fields().len(), 600);
+
+        let large = "x".repeat(MAX_SCHEMA_PREFIX_BYTES);
+        for input in [format!("{large}\na,b\n"), format!("Title\n{large}\n")] {
+            let error = ignored_csv_prefix(&format, input.as_bytes(), 8192)
+                .await
+                .err()
+                .expect("incomplete inference record exceeds the prefix limit");
+            assert!(error.to_string().contains("4 MiB prefix"), "{error}");
+        }
     }
 
     #[tokio::test]
