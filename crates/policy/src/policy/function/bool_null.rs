@@ -45,29 +45,10 @@ impl BoolFunc {
         if_exists: bool,
         values: &HashMap<String, Vec<String>>,
     ) -> bool {
-        for inner in self.0.iter() {
-            if if_exists && !key_is_present(&inner.key, values) {
-                continue;
-            }
-            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
-                if quantifier == Quantifier::ForAllValues {
-                    continue;
-                }
-                return false;
-            };
-
+        self.evaluate_scalar(quantifier, if_exists, false, values, |inner| {
             let expected = if inner.values.0 { "true" } else { "false" };
-            let predicate = |value: &String| value == expected;
-            let holds = match quantifier {
-                Quantifier::None | Quantifier::ForAnyValue => rvalues.iter().any(predicate),
-                Quantifier::ForAllValues => rvalues.iter().all(predicate),
-            };
-            if !holds {
-                return false;
-            }
-        }
-
-        true
+            move |value: &str| value == expected
+        })
     }
 
     // Historical NullIfExists skipped the entire block only if no key was

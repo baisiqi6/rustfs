@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use serde::{
@@ -19,7 +20,7 @@ use serde::{
     de::{self, Visitor},
 };
 
-use super::{key::Key, key_name::KeyName};
+use super::{Quantifier, bool_null::key_is_present, key::Key, key_name::KeyName};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InnerFunc<T>(pub(crate) Vec<FuncKeyValue<T>>);
@@ -41,6 +42,38 @@ impl<T> InnerFunc<T> {
 
     pub fn contains_key_name(&self, key_name: &KeyName) -> bool {
         self.keys().any(|key| key.is(key_name))
+    }
+
+    // Negated comparisons without an explicit qualifier require every value to match.
+    // An absent or empty set has the same result as all/any on an empty iterator.
+    pub(super) fn evaluate_scalar<'a, P: Fn(&str) -> bool>(
+        &'a self,
+        quantifier: Quantifier,
+        if_exists: bool,
+        negated: bool,
+        values: &HashMap<String, Vec<String>>,
+        predicate_for: impl Fn(&'a FuncKeyValue<T>) -> P,
+    ) -> bool {
+        let require_all = match quantifier {
+            Quantifier::ForAllValues => true,
+            Quantifier::ForAnyValue => false,
+            Quantifier::None => negated,
+        };
+        self.0.iter().all(|inner| {
+            if if_exists && !key_is_present(&inner.key, values) {
+                return true;
+            }
+            let Some(actual) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
+                return require_all;
+            };
+            let predicate = predicate_for(inner);
+            let mut actual = actual.iter().map(String::as_str);
+            if require_all {
+                actual.all(predicate)
+            } else {
+                actual.any(predicate)
+            }
+        })
     }
 }
 

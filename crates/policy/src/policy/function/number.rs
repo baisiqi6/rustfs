@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 
 use super::Quantifier;
-use super::bool_null::key_is_present;
 use super::func::InnerFunc;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -41,40 +40,10 @@ impl NumberFunc {
         negated: bool,
         values: &HashMap<String, Vec<String>>,
     ) -> bool {
-        for inner in self.0.iter() {
-            if if_exists && !key_is_present(&inner.key, values) {
-                continue;
-            }
-            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
-                let holds = match quantifier {
-                    Quantifier::ForAllValues => true,
-                    Quantifier::ForAnyValue => false,
-                    Quantifier::None => negated,
-                };
-                if !holds {
-                    return false;
-                }
-                continue;
-            };
-
-            let predicate = |value: &String| value.parse::<i64>().is_ok_and(|rv| op(&rv, &inner.values.0));
-            let holds = match quantifier {
-                Quantifier::ForAllValues => rvalues.iter().all(predicate),
-                Quantifier::ForAnyValue => rvalues.iter().any(predicate),
-                Quantifier::None => {
-                    if negated {
-                        rvalues.iter().all(predicate)
-                    } else {
-                        rvalues.iter().any(predicate)
-                    }
-                }
-            };
-            if !holds {
-                return false;
-            }
-        }
-
-        true
+        self.evaluate_scalar(quantifier, if_exists, negated, values, |inner| {
+            let op = &op;
+            move |value: &str| value.parse::<i64>().is_ok_and(|rv| op(&rv, &inner.values.0))
+        })
     }
 }
 

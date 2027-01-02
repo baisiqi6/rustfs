@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::Quantifier;
-use super::bool_null::key_is_present;
 use super::func::InnerFunc;
 use super::key_name::{AwsKeyName, KeyName};
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -41,24 +40,10 @@ impl DateFunc {
         negated: bool,
         values: &HashMap<String, Vec<String>>,
     ) -> bool {
-        for inner in self.0.iter() {
-            if if_exists && !key_is_present(&inner.key, values) {
-                continue;
-            }
-            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
-                let holds = match quantifier {
-                    Quantifier::ForAllValues => true,
-                    Quantifier::ForAnyValue => false,
-                    Quantifier::None => negated,
-                };
-                if !holds {
-                    return false;
-                }
-                continue;
-            };
-
+        self.evaluate_scalar(quantifier, if_exists, negated, values, |inner| {
+            let op = &op;
             let is_epoch_time = inner.key.is(&KeyName::Aws(AwsKeyName::AWSEpochTime));
-            let predicate = |value: &String| -> bool {
+            move |value: &str| {
                 let parsed = if is_epoch_time {
                     value
                         .parse::<i64>()
@@ -68,24 +53,8 @@ impl DateFunc {
                     OffsetDateTime::parse(value, &Rfc3339).ok()
                 };
                 parsed.is_some_and(|rv| op(&rv, &inner.values.0))
-            };
-            let holds = match quantifier {
-                Quantifier::ForAllValues => rvalues.iter().all(predicate),
-                Quantifier::ForAnyValue => rvalues.iter().any(predicate),
-                Quantifier::None => {
-                    if negated {
-                        rvalues.iter().all(predicate)
-                    } else {
-                        rvalues.iter().any(predicate)
-                    }
-                }
-            };
-            if !holds {
-                return false;
             }
-        }
-
-        true
+        })
     }
 }
 
